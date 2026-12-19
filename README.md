@@ -19,7 +19,8 @@ Switch between 7 built-in pixel-art cats anytime from the right-click menu or sy
 ## Features
 
 - **Keyboard Cat mode (default):** Sits behind a mini pixel desk and keyboard, taps paws as you type (both paws on `Space`/`Enter`), blinks periodically, counts session taps, and naps after 30 seconds of inactivity.
-- **Desktop Pet (Roam) mode:** Walks, sits, blinks, naps, and can **jump onto & perch on open windows/dialogs** (with smooth parabolic arcs and gentle gravity when dropped or when a window moves/closes).
+- **Desktop Pet (Roam) mode:** Walks, sits, blinks, naps, and **jumps onto & perches on open windows/dialogs by default** (with smooth parabolic arcs and gentle gravity when dropped or when a window moves/closes).
+- **Tray-only overlay:** Runs quietly in the system tray without cluttering your taskbar or pager.
 - **Interactive:** Left-click to pet (happy face + floating pixel heart), drag to reposition anywhere, or right-click / use the system tray icon to change cat model, mode, scale (`2x`–`5x`), tap counter, `Always on Top`, `Jump on Windows`, or quit.
 - **Multi-Cat support:** Spawn multiple cats on screen at once (sharing a single global input listener & tray icon) via **Add Cat** / **Remove This Cat** in the right-click or tray menu, or `--count N` at startup.
 - **Persistent preferences:** Automatically remembers your selected cat model, mode, scale, and display options.
@@ -40,12 +41,12 @@ This sets up a local `.venv` (reusing system packages when available, installing
 
 ### Option 2: System Packages
 
-Install Python 3, PyQt5, and `evdev` with your distro's package manager:
+Install Python 3, PyQt5, `evdev`, and `wmctrl` with your distro's package manager:
 
-- **Debian / Ubuntu:** `sudo apt install python3 python3-pyqt5 python3-evdev`
-- **Fedora:** `sudo dnf install python3 python3-qt5 python3-evdev`
-- **Arch / Manjaro:** `sudo pacman -S python python-pyqt5 python-evdev`
-- **openSUSE:** `sudo zypper install python3 python3-qt5 python3-evdev`
+- **Debian / Ubuntu:** `sudo apt install python3 python3-pyqt5 python3-evdev wmctrl`
+- **Fedora:** `sudo dnf install python3 python3-qt5 python3-evdev wmctrl`
+- **Arch / Manjaro:** `sudo pacman -S python python-pyqt5 python-evdev wmctrl`
+- **openSUSE:** `sudo zypper install python3 python3-qt5 python3-evdev wmctrl`
 
 Then run:
 
@@ -81,16 +82,7 @@ sudo usermod -aG input $USER
 
 Then **log out and log back in** (or reboot) for the new group membership to take effect.
 
-## Optional: Window Jumping (`wmctrl`)
-
-In **Desktop Pet (Roam)** mode, **Jump on Windows** uses `wmctrl` (optional) to detect open windows and dialogs:
-
-- **Debian / Ubuntu:** `sudo apt install wmctrl`
-- **Fedora:** `sudo dnf install wmctrl`
-- **Arch / Manjaro:** `sudo pacman -S wmctrl`
-- **openSUSE:** `sudo zypper install wmctrl`
-
-If `wmctrl` is not installed, the cat simply roams along the bottom of the screen. Note that Linux lock screens intentionally block third-party overlay windows for security, so the cat cannot appear on the lock screen.
+Note that Linux lock screens intentionally block third-party overlay windows for security, so the cat cannot appear on the lock screen.
 
 ## License
 
