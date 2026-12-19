@@ -8,6 +8,8 @@ DESKTOP_DIR="${DATA_DIR}/applications"
 DESKTOP_FILE="${DESKTOP_DIR}/pixel-desk-cat.desktop"
 ICON_DIR="${DATA_DIR}/icons/hicolor/64x64/apps"
 ICON_FILE="${ICON_DIR}/pixel-desk-cat.png"
+AUTOSTART_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/autostart"
+AUTOSTART_FILE="${AUTOSTART_DIR}/pixel-desk-cat.desktop"
 
 echo "==> Installing Pixel Desk Cat..."
 
@@ -133,6 +135,23 @@ StartupNotify=false
 EOF
 chmod 644 "${DESKTOP_FILE}"
 echo "==> Installed desktop launcher: ${DESKTOP_FILE}"
+
+# Enable automatic launch on desktop login (XDG Autostart)
+mkdir -p "${AUTOSTART_DIR}"
+cat > "${AUTOSTART_FILE}" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Pixel Desk Cat
+Comment=Lightweight pixelated Desktop Pet and Keyboard Cat
+Exec="${SCRIPT_DIR}/run.sh"
+Icon=${ICON_FILE}
+Terminal=false
+Categories=Utility;Amusement;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+EOF
+chmod 644 "${AUTOSTART_FILE}"
+echo "==> Enabled autostart on login: ${AUTOSTART_FILE}"
 
 # Refresh icon and desktop menu caches when available
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
