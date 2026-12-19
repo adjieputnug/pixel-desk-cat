@@ -18,7 +18,7 @@ Switch between 7 built-in pixel-art cats anytime from the right-click menu or sy
 
 ## Features
 
-- **Keyboard Cat mode (default):** Sits behind a mini pixel desk and keyboard, taps paws as you type (both paws on `Space`/`Enter`), blinks periodically, counts session taps, and naps after 30 seconds of inactivity.
+- **Keyboard Cat mode (default):** Sits behind a mini pixel desk and keyboard, taps paws as you type (both paws on `Space`/`Enter`), blinks periodically, counts session taps, and naps after 5 minutes of inactivity.
 - **Desktop Pet (Roam) mode:** Walks, sits, blinks, naps, and **jumps onto & perches on open windows/dialogs by default** (with smooth parabolic arcs and gentle gravity when dropped or when a window moves/closes).
 - **Tray-only overlay:** Runs quietly in the system tray without cluttering your taskbar or pager.
 - **Interactive:** Left-click to pet (happy face + floating pixel heart), drag to reposition anywhere, or right-click / use the system tray icon to change cat model, mode, scale (`2x`–`5x`), tap counter, `Always on Top`, `Jump on Windows`, or quit.
