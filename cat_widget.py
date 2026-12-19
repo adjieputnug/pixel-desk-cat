@@ -62,8 +62,14 @@ class CatWidget(QWidget):
         mode: str | None = None,
         scale: int | None = None,
         cat_id: str | None = None,
+        manager: CatManager | None = None,
+        shared_listener: GlobalInputListener | None = None,
+        offset_x: int = 0,
     ) -> None:
         super().__init__()
+        self._manager = manager
+        self._owns_listener = shared_listener is None
+        self._offset_x = offset_x
         cfg = load_config()
 
         resolved_mode = mode if mode is not None else cfg.get("mode", "keyboard")
@@ -122,11 +128,14 @@ class CatWidget(QWidget):
         self._overlays: dict = {}
         self._load_sprites()
 
-        # Global input listener
-        self.listener = GlobalInputListener(self)
+        # Global input listener (shared when managed by CatManager)
+        if shared_listener is not None:
+            self.listener = shared_listener
+        else:
+            self.listener = GlobalInputListener(self)
+            self.listener.start()
         self.listener.key_pressed.connect(self._on_global_key)
         self.listener.mouse_pressed.connect(self._on_global_mouse)
-        self.listener.start()
 
         # Window setup
         self._apply_window_flags()
@@ -137,9 +146,9 @@ class CatWidget(QWidget):
         self._update_size()
         self._place_initial_position()
 
-        # System tray icon
+        # System tray icon (owned by CatManager when running in multi-cat mode)
         self._tray: QSystemTrayIcon | None = None
-        if QSystemTrayIcon.isSystemTrayAvailable():
+        if self._manager is None and QSystemTrayIcon.isSystemTrayAvailable():
             self._tray = QSystemTrayIcon(create_tray_icon(self.cat_id), self)
             self._tray.setToolTip("Pixel Desk Cat")
             self._tray.setContextMenu(self._build_menu())
@@ -220,7 +229,8 @@ class CatWidget(QWidget):
         geom = self._screen_geom()
         if geom is None:
             return
-        x = geom.right() - self.width() - 32
+        raw_x = geom.right() - self.width() - 32 - self._offset_x
+        x = max(geom.left(), min(geom.right() - self.width(), raw_x))
         y = geom.bottom() - self.height() - 12
         self.move(x, y)
 
@@ -593,9 +603,28 @@ class CatWidget(QWidget):
         status_act.setEnabled(False)
         menu.addAction(status_act)
 
+        # Multi-cat actions
+        if self._manager is not None:
+            menu.addSeparator()
+            add_menu = menu.addMenu("Add Cat")
+            rand_act = QAction("Random Cat", add_menu)
+            rand_act.triggered.connect(lambda: self._manager.spawn_cat())
+            add_menu.addAction(rand_act)
+            add_menu.addSeparator()
+            for cid, label in CAT_MODELS:
+                act = QAction(label, add_menu)
+                act.triggered.connect(lambda checked=False, c=cid: self._manager.spawn_cat(cat_id=c))
+                add_menu.addAction(act)
+
+            if len(self._manager.cats) > 1:
+                remove_act = QAction("Remove This Cat", menu)
+                remove_act.triggered.connect(lambda: self._manager.remove_cat(self))
+                menu.addAction(remove_act)
+
         menu.addSeparator()
 
-        quit_act = QAction("Quit", menu)
+        quit_label = "Quit All" if self._manager is not None else "Quit"
+        quit_act = QAction(quit_label, menu)
         quit_act.triggered.connect(self.quit_app)
         menu.addAction(quit_act)
 
@@ -699,11 +728,115 @@ class CatWidget(QWidget):
         self._apply_window_flags()
 
     def quit_app(self) -> None:
-        self.close()
-        QApplication.instance().quit()
+        if self._manager is not None:
+            self._manager.quit_all()
+        else:
+            self.close()
+            QApplication.instance().quit()
 
     def closeEvent(self, event) -> None:
-        self.listener.stop()
+        if self._owns_listener:
+            self.listener.stop()
+        else:
+            try:
+                self.listener.key_pressed.disconnect(self._on_global_key)
+                self.listener.mouse_pressed.disconnect(self._on_global_mouse)
+            except (TypeError, RuntimeError):
+                pass
         if self._tray:
             self._tray.hide()
         super().closeEvent(event)
+
+
+class CatManager:
+    """Manages one or more CatWidgets sharing a single input listener and tray icon."""
+
+    def __init__(self) -> None:
+        self.cats: list[CatWidget] = []
+        self.listener = GlobalInputListener()
+        self.listener.start()
+
+        self._tray: QSystemTrayIcon | None = None
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray = QSystemTrayIcon(create_tray_icon(DEFAULT_CAT_ID))
+            self._tray.setToolTip("Pixel Desk Cat")
+            self._tray.setContextMenu(self._build_tray_menu())
+            self._tray.show()
+
+    def _build_tray_menu(self) -> QMenu:
+        menu = QMenu()
+
+        add_menu = menu.addMenu("Add Cat")
+        rand_act = QAction("Random Cat", add_menu)
+        rand_act.triggered.connect(lambda: self.spawn_cat())
+        add_menu.addAction(rand_act)
+        add_menu.addSeparator()
+        for cid, label in CAT_MODELS:
+            act = QAction(label, add_menu)
+            act.triggered.connect(lambda checked=False, c=cid: self.spawn_cat(cat_id=c))
+            add_menu.addAction(act)
+
+        count_act = QAction(f"Active Cats: {len(self.cats)}", menu)
+        count_act.setEnabled(False)
+        menu.addAction(count_act)
+
+        menu.addSeparator()
+        quit_act = QAction("Quit All", menu)
+        quit_act.triggered.connect(self.quit_all)
+        menu.addAction(quit_act)
+        return menu
+
+    def _refresh_tray(self) -> None:
+        if self._tray is None:
+            return
+        if self.cats:
+            self._tray.setIcon(create_tray_icon(self.cats[0].cat_id))
+        self._tray.setContextMenu(self._build_tray_menu())
+
+    def spawn_cat(
+        self,
+        cat_id: str | None = None,
+        mode: str | None = None,
+        scale: int | None = None,
+        offset_x: int | None = None,
+    ) -> CatWidget:
+        if cat_id is None and self.cats:
+            used = {c.cat_id for c in self.cats}
+            available = [cid for cid in CAT_MODEL_IDS if cid not in used]
+            cat_id = random.choice(available if available else list(CAT_MODEL_IDS))
+
+        if offset_x is None:
+            offset_x = (len(self.cats) * 150) % 900
+
+        cat = CatWidget(
+            mode=mode,
+            scale=scale,
+            cat_id=cat_id,
+            manager=self,
+            shared_listener=self.listener,
+            offset_x=offset_x,
+        )
+        self.cats.append(cat)
+        cat.show()
+        self._refresh_tray()
+        return cat
+
+    def remove_cat(self, cat: CatWidget) -> None:
+        if cat in self.cats:
+            self.cats.remove(cat)
+        cat.close()
+        if not self.cats:
+            self.quit_all()
+        else:
+            self._refresh_tray()
+
+    def quit_all(self) -> None:
+        for cat in list(self.cats):
+            cat.close()
+        self.cats.clear()
+        self.listener.stop()
+        if self._tray:
+            self._tray.hide()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
