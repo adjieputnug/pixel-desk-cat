@@ -1,6 +1,6 @@
 """Pixel-art sprite definitions for Pixel Desk Cat.
 
-Supports 6 cat models rendered from character-grid sprites to crisp
+Supports 7 cat models rendered from character-grid sprites to crisp
 nearest-neighbor QPixmaps using PyQt5.
 """
 
@@ -17,6 +17,7 @@ CAT_MODELS: list[tuple[str, str]] = [
     ("orange", "Orange Cat"),
     ("white_calico", "White Calico Cat"),
     ("black_calico", "Black Calico Cat"),
+    ("black_white", "Black White Cat"),
 ]
 
 CAT_MODEL_IDS: tuple[str, ...] = tuple(cid for cid, _ in CAT_MODELS)
@@ -105,6 +106,15 @@ _CAT_PALETTES: dict[str, dict[str, str]] = {
         "c": "#E8DFD5",
         "E": "#F5C542",
         "P": "#E090A4",
+    },
+    "black_white": {
+        "W": "#FFFBF5",
+        "w": "#E8E6E3",
+        "O": "#2F313A",
+        "o": "#1D1F26",
+        "C": "#2F313A",
+        "c": "#1D1F26",
+        "E": "#2B211E",
     },
 }
 
