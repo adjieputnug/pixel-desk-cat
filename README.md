@@ -4,7 +4,7 @@ A lightweight, pixelated **Desktop Pet & Keyboard Cat** for Linux built with Pyt
 
 ## Cat Models
 
-Switch between 6 built-in pixel-art cats anytime from the right-click menu or system tray icon (your choice is saved automatically in `~/.config/pixel-desk-cat/config.json`):
+Switch between 7 built-in pixel-art cats anytime from the right-click menu or system tray icon (your choice is saved automatically in `~/.config/pixel-desk-cat/config.json`):
 
 | ID | Name |
 | --- | --- |
@@ -14,6 +14,7 @@ Switch between 6 built-in pixel-art cats anytime from the right-click menu or sy
 | `orange` | Orange Cat |
 | `white_calico` | White Calico Cat |
 | `black_calico` | Black Calico Cat |
+| `black_white` | Black White Cat |
 
 ## Features
 
