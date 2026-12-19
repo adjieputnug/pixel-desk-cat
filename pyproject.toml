@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pixel-desk-cat"
-version = "1.5.0"
+version = "1.5.1"
 description = "Lightweight pixelated Desktop Pet & Keyboard Cat for Linux."
 readme = "README.md"
 license = { text = "MIT" }

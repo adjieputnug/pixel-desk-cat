@@ -24,7 +24,7 @@ from sprites import (
     get_pet_frames,
 )
 
-SLEEP_TIMEOUT_SEC = 30.0
+SLEEP_TIMEOUT_SEC = 300.0
 TAP_RESET_MS = 140
 HAPPY_DURATION_MS = 900
 OVERLAY_RESERVE_PX = 36  # Extra vertical space above sprite for heart/zzz & counter
@@ -346,12 +346,15 @@ class CatWidget(QWidget):
             self._heart_ticks -= 1
             self.update()
 
-        if not self._is_sleeping and not self._is_happy and idle_sec >= SLEEP_TIMEOUT_SEC:
+        # Keyboard Cat naps after prolonged inactivity (5 minutes)
+        if (
+            self.mode == "keyboard"
+            and not self._is_sleeping
+            and not self._is_happy
+            and idle_sec >= SLEEP_TIMEOUT_SEC
+        ):
             self._is_sleeping = True
-            if self.mode == "pet":
-                self._pet_state = "sleep"
-            else:
-                self._current_kb_frame = "sleep_1"
+            self._current_kb_frame = "sleep_1"
             self.update()
 
         if self._is_sleeping and self._tick_count % 10 == 0:
@@ -425,9 +428,21 @@ class CatWidget(QWidget):
                     self.move(self.x(), new_y)
                 self.update()
             elif not self._is_happy:
-                if not self._is_sleeping and now >= self._pet_state_until:
-                    if self.jump_on_windows and random.random() < 0.35:
+                if now >= self._pet_state_until:
+                    if self._pet_state == "sleep":
+                        # Wake up automatically after a brief catnap
+                        self._is_sleeping = False
+                        self._last_activity = now
+                        self._pet_state = random.choice(["walk", "sit"])
+                        self._pet_dir = random.choice([-1, 1])
+                        self._pet_state_until = now + random.uniform(3.0, 6.0)
+                    elif self.jump_on_windows and random.random() < 0.35:
                         self._start_random_jump(geom, floor_y)
+                    elif random.random() < 0.15:
+                        # Occasional brief 5-9 second catnap
+                        self._is_sleeping = True
+                        self._pet_state = "sleep"
+                        self._pet_state_until = now + random.uniform(5.0, 9.0)
                     elif self._pet_state == "walk":
                         self._pet_state = "sit"
                         self._pet_state_until = now + random.uniform(3.0, 7.0)
