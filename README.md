@@ -28,31 +28,17 @@ Switch between 7 built-in pixel-art cats anytime from the right-click menu or sy
 
 ## Installation
 
-### Option 1: Universal Installer (Recommended)
-
 ```bash
 git clone https://github.com/adjieputnug/pixel-desk-cat.git
 cd pixel-desk-cat
-chmod +x install.sh run.sh
-./install.sh
+chmod +x installer.sh
+./installer.sh
 ```
 
-This sets up a local `.venv` (reusing system packages when available, installing `PyQt5`/`evdev` via `pip` if missing), generates a `64x64` pixel-cat icon in `~/.local/share/icons/hicolor/64x64/apps/pixel-desk-cat.png`, registers the Start Menu launcher in `~/.local/share/applications/pixel-desk-cat.desktop`, and refreshes icon/menu caches automatically.
-
-### Option 2: System Packages
-
-Install Python 3, PyQt5, `evdev`, and `wmctrl` with your distro's package manager:
-
-- **Debian / Ubuntu:** `sudo apt install python3 python3-pyqt5 python3-evdev wmctrl`
-- **Fedora:** `sudo dnf install python3 python3-qt5 python3-evdev wmctrl`
-- **Arch / Manjaro:** `sudo pacman -S python python-pyqt5 python-evdev wmctrl`
-- **openSUSE:** `sudo zypper install python3 python3-qt5 python3-evdev wmctrl`
-
-Then run:
-
-```bash
-./run.sh
-```
+`installer.sh` automatically handles everything across Linux distributions:
+- Detects your package manager (`apt`, `dnf`, `pacman`, `zypper`, `xbps-install`, or `apk`) and installs any missing dependencies (`python3`, `PyQt5`, `evdev`, `wmctrl`) — skips `sudo` if already installed.
+- Sets up a local `.venv` (reusing system packages and falling back to `pip` if needed).
+- Generates the pixel-cat icon and registers the **Pixel Desk Cat** Start Menu shortcut, then refreshes desktop caches.
 
 ## Usage
 
