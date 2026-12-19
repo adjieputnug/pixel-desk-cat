@@ -43,7 +43,7 @@ chmod +x installer.sh
 - Detects your package manager (`apt`, `dnf`, `pacman`, `zypper`, `xbps-install`, or `apk`) and installs any missing dependencies (`python3`, `PyQt5`, `evdev`, `wmctrl`) — skips `sudo` if already installed.
 - Sets up a local `.venv` (reusing system packages and falling back to `pip` if needed).
 - Generates the pixel-cat icon and registers the **Pixel Desk Cat** Start Menu shortcut, then refreshes desktop caches.
-- Enables **Start on Login** automatically via `~/.config/autostart/pixel-desk-cat.desktop` (delete that file anytime to disable autostart).
+- Enables **Start on Login** automatically via `~/.config/autostart/pixel-desk-cat.desktop` (you can toggle **Run on Startup** on/off anytime from the system tray icon or right-click menu).
 
 ## Usage
 
