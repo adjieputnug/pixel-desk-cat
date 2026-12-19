@@ -1,5 +1,9 @@
 # Pixel Desk Cat
 
+<p align="center">
+  <img src="assets/demo.gif" alt="Pixel Desk Cat Demo" width="640">
+</p>
+
 A lightweight, pixelated **Desktop Pet & Keyboard Cat** for Linux built with Python 3 and PyQt5. Works on both **X11** and **Wayland** desktop environments across Linux distributions.
 
 ## Cat Models
