@@ -33,6 +33,49 @@ _CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) /
 CONFIG_PATH = _CONFIG_DIR / "config.json"
 
 
+def _autostart_path() -> Path:
+    cfg_home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return cfg_home / "autostart" / "pixel-desk-cat.desktop"
+
+
+def is_autostart_enabled() -> bool:
+    """Return True if the XDG autostart desktop entry currently exists."""
+    return _autostart_path().is_file()
+
+
+def set_autostart_enabled(enabled: bool) -> None:
+    """Enable or disable XDG autostart on login."""
+    path = _autostart_path()
+    if enabled:
+        repo_dir = Path(__file__).resolve().parent
+        run_sh = repo_dir / "run.sh"
+        data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+        icon_file = data_home / "icons" / "hicolor" / "64x64" / "apps" / "pixel-desk-cat.png"
+        entry = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Pixel Desk Cat\n"
+            "Comment=Lightweight pixelated Desktop Pet and Keyboard Cat\n"
+            f'Exec="{run_sh}"\n'
+            f"Icon={icon_file}\n"
+            "Terminal=false\n"
+            "Categories=Utility;Amusement;\n"
+            "StartupNotify=false\n"
+            "X-GNOME-Autostart-enabled=true\n"
+        )
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(entry, encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+
+
 def load_config() -> dict:
     """Load saved preferences from ~/.config/pixel-desk-cat/config.json."""
     try:
@@ -621,6 +664,11 @@ class CatWidget(QWidget):
         jump_act.triggered.connect(self._toggle_jump_on_windows)
         menu.addAction(jump_act)
 
+        autostart_act = QAction("Run on Startup", menu, checkable=True)
+        autostart_act.setChecked(is_autostart_enabled())
+        autostart_act.triggered.connect(self._toggle_autostart)
+        menu.addAction(autostart_act)
+
         menu.addSeparator()
 
         status_act = QAction(f"Global Input: {self.listener.status_message}", menu)
@@ -746,6 +794,11 @@ class CatWidget(QWidget):
             self._fall_vy = 1.0
         self._save_preferences()
 
+    def _toggle_autostart(self, checked: bool) -> None:
+        set_autostart_enabled(checked)
+        if self._manager is not None:
+            self._manager._refresh_tray()
+
     def _toggle_always_on_top(self, checked: bool) -> None:
         self.always_on_top = checked
         self._save_preferences()
@@ -804,11 +857,20 @@ class CatManager:
         count_act.setEnabled(False)
         menu.addAction(count_act)
 
+        autostart_act = QAction("Run on Startup", menu, checkable=True)
+        autostart_act.setChecked(is_autostart_enabled())
+        autostart_act.triggered.connect(self._toggle_autostart)
+        menu.addAction(autostart_act)
+
         menu.addSeparator()
         quit_act = QAction("Quit All", menu)
         quit_act.triggered.connect(self.quit_all)
         menu.addAction(quit_act)
         return menu
+
+    def _toggle_autostart(self, checked: bool) -> None:
+        set_autostart_enabled(checked)
+        self._refresh_tray()
 
     def _refresh_tray(self) -> None:
         if self._tray is None:
