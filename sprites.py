@@ -431,6 +431,41 @@ _PET_SLEEP_2[18] = "....KOOOWWOOOOOWCCCCcK.........."
 _PET_SLEEP_2[19] = "...KOWWWWOOoOOoWCCcCCKKKKKKK...."
 _PET_SLEEP_2[20] = "...KWWWWWWOOOOOOWWWWWOOoOOOK...."
 
+_PET_JUMP = [
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "...................KKK....KKK...",
+    "..................KOOoK..KCCcK..",
+    ".................KOPPPoKKCPPPcK.",
+    ".................KOOOWWOOWCCCcK.",
+    "................KOWWWOOoOWCCcCK.",
+    "................KWWWWWOOOWWWWWK.",
+    "...............KWWWWWWWWWWWWWWWK",
+    "...............KWWWWWEEWWWWWEEWK",
+    "...............KWWWWWEEWWWWWEEWK",
+    "..KKK..........KWWWWPPWWKKWWPPWK",
+    ".KOOoK....KKKKKKWWWWWWWwPPwWWWWK",
+    "KOOoK...KKWWWOOOWWWWWWWKwwKWWWKK",
+    "KOOK..KKWWWOoOOWWWCCCCWWWWWWKK..",
+    ".KK..KWWWWOOOOOWWWCCcCWWWWWWK...",
+    "....KWWWWWWWWWWWWWCCCCWWWWWKK...",
+    "...KWWWWWWWWWWWWWWWWWWWWWKKWWK..",
+    "..KWWwWWWWWWWWWWWWWWWWWwK.KWWK..",
+    ".KWWK..KKWWWWWWWWWWwKKKK...KK...",
+    "KWWK.....KKKKKKKKKK.............",
+    "KKKK............................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+    "................................",
+]
+
 _PET_RAW_FRAMES: dict[str, list[str]] = {
     "sit_1": _pad(_PET_SIT_1, 32, 32),
     "sit_2": _pad(_PET_SIT_2, 32, 32),
@@ -439,6 +474,7 @@ _PET_RAW_FRAMES: dict[str, list[str]] = {
     "sleep_1": _pad(_PET_SLEEP_1, 32, 32),
     "sleep_2": _pad(_PET_SLEEP_2, 32, 32),
     "happy": _pad(_PET_HAPPY, 32, 32),
+    "jump": _pad(_PET_JUMP, 32, 32),
 }
 
 
