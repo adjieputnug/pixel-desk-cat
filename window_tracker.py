@@ -57,3 +57,21 @@ def get_window_ledges(
         ledges.append((x, y, w))
 
     return ledges
+
+
+def hide_from_taskbar(win_id: int) -> None:
+    """Ask the window manager to omit `win_id` from taskbar and pager."""
+    if shutil.which("wmctrl") is None or win_id <= 0:
+        return
+
+    hex_id = f"0x{win_id:08x}"
+    try:
+        subprocess.run(
+            ["wmctrl", "-i", "-r", hex_id, "-b", "add,skip_taskbar,skip_pager"],
+            capture_output=True,
+            timeout=0.5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+

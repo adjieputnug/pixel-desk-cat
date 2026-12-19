@@ -13,7 +13,7 @@ from PyQt5.QtGui import QColor, QFont, QPainter, QPen
 from PyQt5.QtWidgets import QAction, QActionGroup, QApplication, QMenu, QSystemTrayIcon, QWidget
 
 from input_listener import GlobalInputListener
-from window_tracker import get_window_ledges
+from window_tracker import get_window_ledges, hide_from_taskbar
 from sprites import (
     CAT_MODEL_IDS,
     CAT_MODELS,
@@ -205,6 +205,14 @@ class CatWidget(QWidget):
         )
         self._overlays = get_overlays(scale=self.scale)
 
+    def _apply_skip_taskbar(self) -> None:
+        if self.isVisible():
+            hide_from_taskbar(int(self.winId()))
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(80, self._apply_skip_taskbar)
+
     def _apply_window_flags(self) -> None:
         flags = Qt.FramelessWindowHint | Qt.Tool
         if self.always_on_top:
@@ -213,6 +221,7 @@ class CatWidget(QWidget):
         self.setWindowFlags(flags)
         if was_visible:
             self.show()
+            QTimer.singleShot(80, self._apply_skip_taskbar)
 
     def _update_size(self) -> None:
         if self.mode == "keyboard":
