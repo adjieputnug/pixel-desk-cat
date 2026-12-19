@@ -19,8 +19,8 @@ Switch between 7 built-in pixel-art cats anytime from the right-click menu or sy
 ## Features
 
 - **Keyboard Cat mode (default):** Sits behind a mini pixel desk and keyboard, taps paws as you type (both paws on `Space`/`Enter`), blinks periodically, counts session taps, and naps after 30 seconds of inactivity.
-- **Desktop Pet (Roam) mode:** Walks, sits, blinks, and naps along the bottom of your screen.
-- **Interactive:** Left-click to pet (happy face + floating pixel heart), drag to reposition anywhere, or right-click / use the system tray icon to change cat model, mode, scale (`2x`–`5x`), tap counter, `Always on Top`, or quit.
+- **Desktop Pet (Roam) mode:** Walks, sits, blinks, naps, and can **jump onto & perch on open windows/dialogs** (with smooth parabolic arcs and gentle gravity when dropped or when a window moves/closes).
+- **Interactive:** Left-click to pet (happy face + floating pixel heart), drag to reposition anywhere, or right-click / use the system tray icon to change cat model, mode, scale (`2x`–`5x`), tap counter, `Always on Top`, `Jump on Windows`, or quit.
 - **Persistent preferences:** Automatically remembers your selected cat model, mode, scale, and display options.
 - **Wayland & X11 friendly:** `run.sh` defaults `QT_QPA_PLATFORM=xcb` on Wayland sessions so window positioning works reliably.
 
@@ -78,6 +78,17 @@ sudo usermod -aG input $USER
 ```
 
 Then **log out and log back in** (or reboot) for the new group membership to take effect.
+
+## Optional: Window Jumping (`wmctrl`)
+
+In **Desktop Pet (Roam)** mode, **Jump on Windows** uses `wmctrl` (optional) to detect open windows and dialogs:
+
+- **Debian / Ubuntu:** `sudo apt install wmctrl`
+- **Fedora:** `sudo dnf install wmctrl`
+- **Arch / Manjaro:** `sudo pacman -S wmctrl`
+- **openSUSE:** `sudo zypper install wmctrl`
+
+If `wmctrl` is not installed, the cat simply roams along the bottom of the screen. Note that Linux lock screens intentionally block third-party overlay windows for security, so the cat cannot appear on the lock screen.
 
 ## License
 

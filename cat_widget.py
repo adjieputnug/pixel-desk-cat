@@ -13,6 +13,7 @@ from PyQt5.QtGui import QColor, QFont, QPainter, QPen
 from PyQt5.QtWidgets import QAction, QActionGroup, QApplication, QMenu, QSystemTrayIcon, QWidget
 
 from input_listener import GlobalInputListener
+from window_tracker import get_window_ledges
 from sprites import (
     CAT_MODEL_IDS,
     CAT_MODELS,
@@ -79,6 +80,7 @@ class CatWidget(QWidget):
 
         self.always_on_top = bool(cfg.get("always_on_top", True))
         self.show_counter = bool(cfg.get("show_counter", True))
+        self.jump_on_windows = bool(cfg.get("jump_on_windows", True))
         self.tap_count = 0
 
         # Animation state
@@ -93,11 +95,19 @@ class CatWidget(QWidget):
         # Floating heart animation
         self._heart_ticks = 0
 
-        # Pet roam state
-        self._pet_state = "sit"  # "sit" | "walk" | "sleep"
+        # Pet roam & jump/ledge state
+        self._pet_state = "sit"  # "sit" | "walk" | "sleep" | "jump" | "fall"
         self._pet_dir = 1  # 1 = right, -1 = left
         self._pet_walk_frame = 0
         self._pet_state_until = time.monotonic() + random.uniform(3.0, 6.0)
+        self._cached_ledges: list[tuple[int, int, int]] = []
+        self._current_ledge: tuple[int, int, int] | None = None
+        self._jump_start = QPoint()
+        self._jump_target = QPoint()
+        self._jump_step = 0
+        self._jump_total_steps = 16
+        self._jump_target_ledge: tuple[int, int, int] | None = None
+        self._fall_vy = 0.0
 
         # Drag state
         self._dragging = False
@@ -169,6 +179,7 @@ class CatWidget(QWidget):
                 "scale": self.scale,
                 "show_counter": self.show_counter,
                 "always_on_top": self.always_on_top,
+                "jump_on_windows": self.jump_on_windows,
             }
         )
 
@@ -330,32 +341,106 @@ class CatWidget(QWidget):
                 self._current_kb_frame = "sleep_2" if self._sleep_toggle else "sleep_1"
             self.update()
 
-        if self.mode == "pet" and not self._dragging and not self._is_happy:
-            if not self._is_sleeping and now >= self._pet_state_until:
-                if self._pet_state == "walk":
-                    self._pet_state = "sit"
-                    self._pet_state_until = now + random.uniform(3.0, 7.0)
-                else:
-                    self._pet_state = "walk"
-                    self._pet_dir = random.choice([-1, 1])
-                    self._pet_state_until = now + random.uniform(2.5, 6.0)
-                self.update()
+        if self.mode == "pet" and not self._dragging:
+            geom = self._screen_geom()
+            floor_y = (geom.bottom() - self.height() - 12) if geom is not None else self.y()
 
-            if self._pet_state == "walk":
-                geom = self._screen_geom()
-                if geom is not None:
+            if self.jump_on_windows and self._tick_count % 30 == 0:
+                self._cached_ledges = get_window_ledges()
+
+            # Verify current ledge still exists (within tolerance)
+            if self._current_ledge is not None and self._pet_state not in ("jump", "fall"):
+                lx, ly, lw = self._current_ledge
+                matched = next(
+                    (
+                        (x, y, w)
+                        for x, y, w in self._cached_ledges
+                        if abs(x - lx) <= 20 and abs(y - ly) <= 20 and abs(w - lw) <= 20
+                    ),
+                    None,
+                )
+                if not self.jump_on_windows or (self._cached_ledges and matched is None):
+                    self._current_ledge = None
+                    self._pet_state = "fall"
+                    self._fall_vy = 1.0
+                elif matched is not None:
+                    self._current_ledge = matched
+
+            if self._pet_state == "jump":
+                self._jump_step += 1
+                t = min(1.0, self._jump_step / max(1, self._jump_total_steps))
+                dx = self._jump_target.x() - self._jump_start.x()
+                dy = self._jump_target.y() - self._jump_start.y()
+                arc_height = max(48, min(140, abs(dy) // 2 + 48))
+                nx = int(self._jump_start.x() + dx * t)
+                ny = int(self._jump_start.y() + dy * t - arc_height * 4.0 * t * (1.0 - t))
+                self.move(nx, ny)
+                if t >= 1.0:
+                    self.move(self._jump_target)
+                    self._current_ledge = self._jump_target_ledge
+                    self._pet_state = "sit"
+                    self._pet_state_until = now + random.uniform(3.0, 6.0)
+                self.update()
+            elif self._pet_state == "fall":
+                self._fall_vy = min(18.0, self._fall_vy + 1.4)
+                new_y = self.y() + int(self._fall_vy)
+                landed = False
+                if self.jump_on_windows:
+                    cx = self.x() + self.width() // 2
+                    for lx, ly, lw in sorted(self._cached_ledges, key=lambda l: l[1]):
+                        ledge_top = ly - self.height() + 8
+                        if lx <= cx <= lx + lw and self.y() <= ledge_top <= new_y:
+                            self.move(self.x(), ledge_top)
+                            self._current_ledge = (lx, ly, lw)
+                            landed = True
+                            break
+                if not landed and new_y >= floor_y:
+                    self.move(self.x(), floor_y)
+                    self._current_ledge = None
+                    landed = True
+                if landed:
+                    self._fall_vy = 0.0
+                    self._pet_state = "sit"
+                    self._pet_state_until = now + random.uniform(2.5, 5.5)
+                else:
+                    self.move(self.x(), new_y)
+                self.update()
+            elif not self._is_happy:
+                if not self._is_sleeping and now >= self._pet_state_until:
+                    if self.jump_on_windows and random.random() < 0.35:
+                        self._start_random_jump(geom, floor_y)
+                    elif self._pet_state == "walk":
+                        self._pet_state = "sit"
+                        self._pet_state_until = now + random.uniform(3.0, 7.0)
+                    else:
+                        self._pet_state = "walk"
+                        self._pet_dir = random.choice([-1, 1])
+                        self._pet_state_until = now + random.uniform(2.5, 6.0)
+                    self.update()
+
+                if self._pet_state == "walk":
+                    if self._current_ledge is not None:
+                        lx, _ly, lw = self._current_ledge
+                        min_x = lx
+                        max_x = max(lx, lx + lw - self.width())
+                    elif geom is not None:
+                        min_x = geom.left()
+                        max_x = max(geom.left(), geom.right() - self.width())
+                    else:
+                        min_x = max_x = self.x()
+
                     step = max(2, self.scale)
                     new_x = self.x() + self._pet_dir * step
-                    if new_x <= geom.left():
-                        new_x = geom.left()
+                    if new_x <= min_x:
+                        new_x = min_x
                         self._pet_dir = 1
-                    elif new_x + self.width() >= geom.right():
-                        new_x = geom.right() - self.width()
+                    elif new_x >= max_x:
+                        new_x = max_x
                         self._pet_dir = -1
                     self.move(new_x, self.y())
-                if self._tick_count % 4 == 0:
-                    self._pet_walk_frame = 1 - self._pet_walk_frame
-                    self.update()
+                    if self._tick_count % 4 == 0:
+                        self._pet_walk_frame = 1 - self._pet_walk_frame
+                        self.update()
 
     # ------------------------------------------------------------------
     # Painting
@@ -368,7 +453,9 @@ class CatWidget(QWidget):
             pm = self._kb_frames.get(self._current_kb_frame, self._kb_frames["idle_open"])
         else:
             frames = self._pet_frames_right if self._pet_dir >= 0 else self._pet_frames_left
-            if self._is_happy:
+            if self._pet_state in ("jump", "fall"):
+                pm = frames["jump"]
+            elif self._is_happy:
                 pm = frames["happy"]
             elif self._is_sleeping or self._pet_state == "sleep":
                 pm = frames["sleep_2" if self._sleep_toggle else "sleep_1"]
@@ -435,6 +522,14 @@ class CatWidget(QWidget):
             self._dragging = False
             if not self._moved_during_press:
                 self._pet_cat()
+            elif self.mode == "pet":
+                self._current_ledge = None
+                geom = self._screen_geom()
+                floor_y = (geom.bottom() - self.height() - 12) if geom is not None else self.y()
+                if self.y() < floor_y:
+                    self._cached_ledges = get_window_ledges() if self.jump_on_windows else []
+                    self._pet_state = "fall"
+                    self._fall_vy = 1.0
             event.accept()
 
     # ------------------------------------------------------------------
@@ -486,6 +581,11 @@ class CatWidget(QWidget):
         top_act.setChecked(self.always_on_top)
         top_act.triggered.connect(self._toggle_always_on_top)
         menu.addAction(top_act)
+
+        jump_act = QAction("Jump on Windows", menu, checkable=True)
+        jump_act.setChecked(self.jump_on_windows)
+        jump_act.triggered.connect(self._toggle_jump_on_windows)
+        menu.addAction(jump_act)
 
         menu.addSeparator()
 
@@ -546,6 +646,52 @@ class CatWidget(QWidget):
     def _reset_counter(self) -> None:
         self.tap_count = 0
         self.update()
+
+    def _start_jump_to(self, target_pos: QPoint, target_ledge: tuple[int, int, int] | None) -> None:
+        self._jump_start = QPoint(self.x(), self.y())
+        self._jump_target = target_pos
+        self._jump_target_ledge = target_ledge
+        self._jump_step = 0
+        self._jump_total_steps = 16
+        self._pet_dir = 1 if target_pos.x() >= self.x() else -1
+        self._pet_state = "jump"
+
+    def _start_random_jump(self, geom, floor_y: int) -> None:
+        ledges = get_window_ledges()
+        self._cached_ledges = ledges
+        if self._current_ledge is None:
+            if not ledges:
+                return
+            ledge = random.choice(ledges)
+            lx, ly, lw = ledge
+            max_tx = max(lx, lx + lw - self.width())
+            tx = random.randint(lx, max_tx)
+            ty = ly - self.height() + 8
+            self._start_jump_to(QPoint(tx, ty), ledge)
+        else:
+            # Either jump to another ledge or back down to the screen floor
+            others = [l for l in ledges if l != self._current_ledge]
+            if others and random.random() < 0.5:
+                ledge = random.choice(others)
+                lx, ly, lw = ledge
+                max_tx = max(lx, lx + lw - self.width())
+                tx = random.randint(lx, max_tx)
+                ty = ly - self.height() + 8
+                self._start_jump_to(QPoint(tx, ty), ledge)
+            else:
+                if geom is not None:
+                    tx = random.randint(geom.left(), max(geom.left(), geom.right() - self.width()))
+                else:
+                    tx = self.x()
+                self._start_jump_to(QPoint(tx, floor_y), None)
+
+    def _toggle_jump_on_windows(self, checked: bool) -> None:
+        self.jump_on_windows = checked
+        if not checked and self._current_ledge is not None:
+            self._current_ledge = None
+            self._pet_state = "fall"
+            self._fall_vy = 1.0
+        self._save_preferences()
 
     def _toggle_always_on_top(self, checked: bool) -> None:
         self.always_on_top = checked
