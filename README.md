@@ -22,10 +22,9 @@ Switch between 7 built-in pixel-art cats anytime from the right-click menu or sy
 
 ## Features
 
-- **Keyboard Cat mode (default):** Sits behind a mini pixel desk and keyboard, taps paws as you type (both paws on `Space`/`Enter`), blinks periodically, and counts session taps. After 30 seconds idle it wanders off to play and **runs back fast to its desk** when you start typing or clicking again (full nap after 10 minutes).
-- **Desktop Pet (Roam) mode:** Walks, sits, blinks, naps, plays solo (**zoomies** & mini-hops), and **jumps onto & perches on open windows/dialogs by default** (with smooth parabolic arcs and gentle gravity when dropped or when a window moves/closes).
+- **Unified Keyboard Cat & Free Roam:** Starts behind a mini pixel desk and keyboard, tapping paws as you type (both paws on `Space`/`Enter`), blinking, and counting session taps. After 30 seconds idle, it automatically enters **Free Roam** — walking, playing solo (**zoomies** & mini-hops), **jumping onto & perching on open windows/dialogs**, and interacting with other cats — then **runs back fast to its desk** the moment you start typing or clicking again (full nap after 10 minutes).
 - **Tray-only overlay:** Runs quietly in the system tray without cluttering your taskbar or pager.
-- **Interactive:** Left-click to pet (happy face + floating pixel heart), drag to reposition anywhere, or right-click / use the system tray icon to change cat model, mode, scale (`2x`–`5x`), tap counter, `Always on Top`, `Jump on Windows`, or quit.
+- **Interactive:** Left-click to pet (happy face + floating pixel heart), drag to reposition anywhere, or right-click / use the system tray icon to change cat model, scale (`2x`–`5x`), tap counter, `Always on Top`, `Jump on Windows`, `Run on Startup`, or quit.
 - **Multi-Cat Chaos Play:** Spawn multiple cats on screen at once (sharing a single global input listener & tray icon) via **Add Cat** / **Remove This Cat** in the right-click or tray menu, `--count N`, or `--cats model1,model2`. Multiple cats interact with chases, fleeing, and collision bounces with comic bubbles.
 - **Persistent preferences:** Automatically remembers your selected cat model, mode, scale, and display options.
 - **Wayland & X11 friendly:** `run.sh` defaults `QT_QPA_PLATFORM=xcb` on Wayland sessions so window positioning works reliably.
@@ -54,9 +53,9 @@ chmod +x installer.sh
 Optional CLI flags (override saved preferences):
 
 ```bash
-./run.sh --cat black_calico --mode keyboard --scale 4
-./run.sh --cat white_gray --mode pet --scale 3
-./run.sh --count 3 --mode pet
+./run.sh --cat black_calico --scale 4
+./run.sh --cat white_gray --scale 3
+./run.sh --count 3
 ./run.sh --cats orange_white,black_calico,white_gray
 ```
 

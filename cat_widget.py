@@ -106,7 +106,6 @@ class CatWidget(QWidget):
 
     def __init__(
         self,
-        mode: str | None = None,
         scale: int | None = None,
         cat_id: str | None = None,
         manager: CatManager | None = None,
@@ -118,9 +117,6 @@ class CatWidget(QWidget):
         self._owns_listener = shared_listener is None
         self._offset_x = offset_x
         cfg = load_config()
-
-        resolved_mode = mode if mode is not None else cfg.get("mode", "keyboard")
-        self.mode = resolved_mode if resolved_mode in ("keyboard", "pet") else "keyboard"
 
         resolved_scale = scale if scale is not None else cfg.get("scale", 4)
         try:
@@ -241,7 +237,6 @@ class CatWidget(QWidget):
         save_config(
             {
                 "cat_id": self.cat_id,
-                "mode": self.mode,
                 "scale": self.scale,
                 "show_counter": self.show_counter,
                 "always_on_top": self.always_on_top,
@@ -281,7 +276,7 @@ class CatWidget(QWidget):
             QTimer.singleShot(80, self._apply_skip_taskbar)
 
     def _update_size(self) -> None:
-        if self.mode == "keyboard" and not self._idle_roaming:
+        if not self._idle_roaming:
             pm = self._kb_frames["idle_open"]
         else:
             pm = self._pet_frames_right["sit_1"]
@@ -351,10 +346,7 @@ class CatWidget(QWidget):
         self._trigger_tap(kind)
 
     def _on_global_mouse(self) -> None:
-        if self.mode == "keyboard":
-            self._trigger_tap("alternate")
-        else:
-            self._wake_up()
+        self._trigger_tap("alternate")
 
     def keyPressEvent(self, event) -> None:
         """Fallback keyboard animation when the cat window has focus."""
@@ -380,7 +372,7 @@ class CatWidget(QWidget):
         self._wake_up()
         self._is_happy = True
         self._heart_ticks = 18
-        if self.mode == "keyboard":
+        if not self._idle_roaming:
             self._current_kb_frame = "happy"
         else:
             self._pet_state = "sit"
@@ -403,7 +395,7 @@ class CatWidget(QWidget):
             c
             for c in self._manager.cats
             if c is not self
-            and (c.mode == "pet" or c._idle_roaming)
+            and c._idle_roaming
             and not c._is_sleeping
             and not c._returning_to_desk
             and not c._dragging
@@ -461,8 +453,7 @@ class CatWidget(QWidget):
 
         # Keyboard Cat leaves the desk to roam and play after 30s idle
         if (
-            self.mode == "keyboard"
-            and not self._idle_roaming
+            not self._idle_roaming
             and not self._is_happy
             and not self._dragging
             and idle_sec >= IDLE_ROAM_TIMEOUT_SEC
@@ -479,7 +470,7 @@ class CatWidget(QWidget):
 
         if self._is_sleeping and self._tick_count % 10 == 0:
             self._sleep_toggle = not self._sleep_toggle
-            if self.mode == "keyboard" and not self._idle_roaming:
+            if not self._idle_roaming:
                 self._current_kb_frame = "sleep_2" if self._sleep_toggle else "sleep_1"
             self.update()
 
@@ -513,7 +504,7 @@ class CatWidget(QWidget):
                     self.update()
             return
 
-        if (self.mode == "pet" or self._idle_roaming) and not self._dragging:
+        if self._idle_roaming and not self._dragging:
             geom = self._screen_geom()
             floor_y = (geom.bottom() - self.height() - 12) if geom is not None else self.y()
 
@@ -627,46 +618,7 @@ class CatWidget(QWidget):
                     siblings = self._get_roaming_siblings()
                     roll = random.random()
 
-                    if self._idle_roaming:
-                        if siblings and roll < 0.35:
-                            target = random.choice(siblings)
-                            self._play_mode = "chase"
-                            self._play_target = target
-                            self._pet_state = "walk"
-                            self._pet_dir = 1 if target.x() >= self.x() else -1
-                            self._pet_state_until = now + random.uniform(2.8, 4.8)
-                            self._trigger_play_bubble(random.choice(["KEJAR!", "TAG!"]), 28)
-                        elif roll < 0.55:
-                            self._play_mode = "zoomies"
-                            self._pet_state = "walk"
-                            self._pet_dir = random.choice([-1, 1])
-                            self._pet_state_until = now + random.uniform(2.0, 3.8)
-                            self._trigger_play_bubble(random.choice(["ZOOMIES!", "NYOOM!"]), 26)
-                        elif roll < 0.70:
-                            hop_dx = random.choice([-1, 1]) * random.randint(60, 120)
-                            self._start_mini_hop(hop_dx, geom, floor_y)
-                            self._trigger_play_bubble(random.choice(["HOP!", "POUNCE!"]), 22)
-                        elif self.jump_on_windows and roll < 0.85:
-                            self._start_random_jump(geom, floor_y)
-                        elif roll < 0.93:
-                            self._is_happy = True
-                            self._heart_ticks = 18
-                            self._pet_state = "sit"
-                            self._pet_state_until = now + random.uniform(1.5, 2.5)
-                            self._happy_timer.start(HAPPY_DURATION_MS)
-                        else:
-                            self._pet_state = "sit" if self._pet_state == "walk" else "walk"
-                            self._pet_dir = random.choice([-1, 1])
-                            self._pet_state_until = now + random.uniform(2.0, 4.5)
-                        self.update()
-                    elif self._pet_state == "sleep":
-                        # Wake up automatically after a brief catnap
-                        self._is_sleeping = False
-                        self._last_activity = now
-                        self._pet_state = random.choice(["walk", "sit"])
-                        self._pet_dir = random.choice([-1, 1])
-                        self._pet_state_until = now + random.uniform(3.0, 6.0)
-                    elif siblings and roll < 0.35:
+                    if siblings and roll < 0.30:
                         target = random.choice(siblings)
                         self._play_mode = "chase"
                         self._play_target = target
@@ -674,30 +626,31 @@ class CatWidget(QWidget):
                         self._pet_dir = 1 if target.x() >= self.x() else -1
                         self._pet_state_until = now + random.uniform(2.8, 4.8)
                         self._trigger_play_bubble(random.choice(["KEJAR!", "TAG!"]), 28)
-                    elif roll < 0.55:
+                    elif self.jump_on_windows and roll < 0.55:
+                        if not self._start_random_jump(geom, floor_y):
+                            self._pet_state = "walk"
+                            self._pet_dir = random.choice([-1, 1])
+                            self._pet_state_until = now + random.uniform(2.0, 4.0)
+                    elif roll < 0.72:
                         self._play_mode = "zoomies"
                         self._pet_state = "walk"
                         self._pet_dir = random.choice([-1, 1])
                         self._pet_state_until = now + random.uniform(2.0, 3.8)
                         self._trigger_play_bubble(random.choice(["ZOOMIES!", "NYOOM!"]), 26)
-                    elif roll < 0.70:
+                    elif roll < 0.85:
                         hop_dx = random.choice([-1, 1]) * random.randint(60, 120)
                         self._start_mini_hop(hop_dx, geom, floor_y)
                         self._trigger_play_bubble(random.choice(["HOP!", "POUNCE!"]), 22)
-                    elif self.jump_on_windows and roll < 0.85:
-                        self._start_random_jump(geom, floor_y)
-                    elif roll < 0.92:
-                        # Occasional brief 5-9 second catnap
-                        self._is_sleeping = True
-                        self._pet_state = "sleep"
-                        self._pet_state_until = now + random.uniform(5.0, 9.0)
-                    elif self._pet_state == "walk":
+                    elif roll < 0.93:
+                        self._is_happy = True
+                        self._heart_ticks = 18
                         self._pet_state = "sit"
-                        self._pet_state_until = now + random.uniform(2.5, 5.5)
+                        self._pet_state_until = now + random.uniform(1.5, 2.5)
+                        self._happy_timer.start(HAPPY_DURATION_MS)
                     else:
-                        self._pet_state = "walk"
+                        self._pet_state = "sit" if self._pet_state == "walk" else "walk"
                         self._pet_dir = random.choice([-1, 1])
-                        self._pet_state_until = now + random.uniform(2.5, 6.0)
+                        self._pet_state_until = now + random.uniform(2.0, 4.5)
                     self.update()
 
                 if self._pet_state == "walk":
@@ -759,7 +712,7 @@ class CatWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, False)
 
-        if self.mode == "keyboard" and not self._idle_roaming:
+        if not self._idle_roaming:
             pm = self._kb_frames.get(self._current_kb_frame, self._kb_frames["idle_open"])
         else:
             frames = self._pet_frames_right if self._pet_dir >= 0 else self._pet_frames_left
@@ -789,7 +742,7 @@ class CatWidget(QWidget):
             zy = 6 if self._sleep_toggle else 12
             painter.drawPixmap(zx, zy, zzz)
 
-        if self.show_counter and self.mode == "keyboard" and not self._idle_roaming:
+        if self.show_counter and not self._idle_roaming:
             text = f"{self.tap_count}"
             font = QFont("Monospace", 9, QFont.Bold)
             painter.setFont(font)
@@ -847,7 +800,7 @@ class CatWidget(QWidget):
             self._dragging = False
             if not self._moved_during_press:
                 self._pet_cat()
-            elif self.mode == "pet" or self._idle_roaming:
+            elif self._idle_roaming:
                 self._current_ledge = None
                 geom = self._screen_geom()
                 floor_y = (geom.bottom() - self.height() - 12) if geom is not None else self.y()
@@ -872,16 +825,6 @@ class CatWidget(QWidget):
             act.triggered.connect(lambda checked, c=cid: self.set_cat(c))
             cat_group.addAction(act)
             cat_menu.addAction(act)
-
-        # Mode switch
-        mode_menu = menu.addMenu("Mode")
-        mode_group = QActionGroup(mode_menu)
-        for key, label in (("keyboard", "Keyboard Cat"), ("pet", "Desktop Pet (Roam)")):
-            act = QAction(label, mode_menu, checkable=True)
-            act.setChecked(self.mode == key)
-            act.triggered.connect(lambda checked, m=key: self.set_mode(m))
-            mode_group.addAction(act)
-            mode_menu.addAction(act)
 
         # Scale switch
         scale_menu = menu.addMenu("Scale")
@@ -961,20 +904,6 @@ class CatWidget(QWidget):
         self._save_preferences()
         self.update()
 
-    def set_mode(self, mode: str) -> None:
-        if mode not in ("keyboard", "pet") or mode == self.mode:
-            return
-        self.mode = mode
-        self._wake_up()
-        self._update_size()
-        if mode == "pet":
-            self._pet_state = "sit"
-            self._pet_state_until = time.monotonic() + 3.0
-        if self._tray:
-            self._tray.setContextMenu(self._build_menu())
-        self._save_preferences()
-        self.update()
-
     def set_scale(self, scale: int) -> None:
         scale = max(2, min(5, scale))
         if scale == self.scale:
@@ -1005,18 +934,19 @@ class CatWidget(QWidget):
         self._pet_dir = 1 if target_pos.x() >= self.x() else -1
         self._pet_state = "jump"
 
-    def _start_random_jump(self, geom, floor_y: int) -> None:
+    def _start_random_jump(self, geom, floor_y: int) -> bool:
         ledges = get_window_ledges()
         self._cached_ledges = ledges
         if self._current_ledge is None:
             if not ledges:
-                return
+                return False
             ledge = random.choice(ledges)
             lx, ly, lw = ledge
             max_tx = max(lx, lx + lw - self.width())
             tx = random.randint(lx, max_tx)
             ty = ly - self.height() + 8
             self._start_jump_to(QPoint(tx, ty), ledge)
+            return True
         else:
             # Either jump to another ledge or back down to the screen floor
             others = [l for l in ledges if l != self._current_ledge]
@@ -1033,6 +963,7 @@ class CatWidget(QWidget):
                 else:
                     tx = self.x()
                 self._start_jump_to(QPoint(tx, floor_y), None)
+            return True
 
     def _toggle_jump_on_windows(self, checked: bool) -> None:
         self.jump_on_windows = checked
@@ -1130,7 +1061,6 @@ class CatManager:
     def spawn_cat(
         self,
         cat_id: str | None = None,
-        mode: str | None = None,
         scale: int | None = None,
         offset_x: int | None = None,
     ) -> CatWidget:
@@ -1143,7 +1073,6 @@ class CatManager:
             offset_x = (len(self.cats) * 150) % 900
 
         cat = CatWidget(
-            mode=mode,
             scale=scale,
             cat_id=cat_id,
             manager=self,
