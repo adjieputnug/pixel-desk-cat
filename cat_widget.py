@@ -13,7 +13,6 @@ from PyQt5.QtGui import QColor, QFont, QPainter, QPen
 from PyQt5.QtWidgets import QAction, QActionGroup, QApplication, QMenu, QSystemTrayIcon, QWidget
 
 from input_listener import GlobalInputListener
-from security_watcher import SecurityWatcher, play_meow
 from window_tracker import get_window_ledges, hide_from_taskbar
 from sprites import (
     CAT_MODEL_IDS,
@@ -151,10 +150,6 @@ class CatWidget(QWidget):
 
         # Floating heart animation
         self._heart_ticks = 0
-
-        # Security alert animation
-        self._alert_ticks = 0
-        self._alert_text = ""
 
         # Play & multi-cat chaos ("rusuh") state
         self._play_mode = ""  # "" | "zoomies" | "chase" | "flee"
@@ -432,16 +427,6 @@ class CatWidget(QWidget):
         self._pet_dir = 1 if dx >= 0 else -1
         self._pet_state = "jump"
 
-    def trigger_security_alert(self, source: str, detail: str) -> None:
-        """Wake up and show a pulsing meow alert badge for security events."""
-        self._wake_up()
-        text = f"MEOW! {source}: {detail}"
-        if len(text) > 36:
-            text = text[:33] + "..."
-        self._alert_text = text
-        self._alert_ticks = 140
-        self.update()
-
     def _do_blink(self) -> None:
         if self._is_sleeping or self._is_happy:
             return
@@ -468,10 +453,6 @@ class CatWidget(QWidget):
 
         if self._heart_ticks > 0:
             self._heart_ticks -= 1
-            self.update()
-
-        if self._alert_ticks > 0:
-            self._alert_ticks -= 1
             self.update()
 
         if self._play_bubble_ticks > 0:
@@ -823,22 +804,7 @@ class CatWidget(QWidget):
             painter.setPen(QColor("#FFFBF5"))
             painter.drawText(bx, by, tw, th, Qt.AlignCenter, text)
 
-        if self._alert_ticks > 0 and self._alert_text:
-            font = QFont("Monospace", 8, QFont.Bold)
-            painter.setFont(font)
-            fm = painter.fontMetrics()
-            tw = min(self.width() - 4, fm.horizontalAdvance(self._alert_text) + 10)
-            th = fm.height() + 6
-            bx = max(2, (self.width() - tw) // 2)
-            by = 2
-            border_color = QColor("#FF4D4D") if (self._alert_ticks // 5) % 2 == 0 else QColor("#FF9E2C")
-            painter.setBrush(QColor(110, 14, 14, 235))
-            painter.setPen(QPen(border_color, 2))
-            painter.drawRoundedRect(bx, by, tw, th, 5, 5)
-            painter.setPen(QColor("#FFF8F0"))
-            elided = fm.elidedText(self._alert_text, Qt.ElideRight, max(10, tw - 8))
-            painter.drawText(bx + 4, by, tw - 8, th, Qt.AlignCenter, elided)
-        elif self._play_bubble_ticks > 0 and self._play_bubble_text:
+        if self._play_bubble_ticks > 0 and self._play_bubble_text:
             font = QFont("Monospace", 8, QFont.Bold)
             painter.setFont(font)
             fm = painter.fontMetrics()
@@ -977,10 +943,6 @@ class CatWidget(QWidget):
 
         menu.addSeparator()
 
-        test_alert_act = QAction("Test Meow Alert (Security)", menu)
-        test_alert_act.triggered.connect(self._test_security_alert)
-        menu.addAction(test_alert_act)
-
         quit_label = "Quit All" if self._manager is not None else "Quit"
         quit_act = QAction(quit_label, menu)
         quit_act.triggered.connect(self.quit_app)
@@ -1090,13 +1052,6 @@ class CatWidget(QWidget):
         self._save_preferences()
         self._apply_window_flags()
 
-    def _test_security_alert(self) -> None:
-        if self._manager is not None:
-            self._manager._on_threat_detected("Antivirus", "Isolating threat!")
-        else:
-            play_meow()
-            self.trigger_security_alert("Antivirus", "Isolating threat!")
-
     def quit_app(self) -> None:
         if self._manager is not None:
             self._manager.quit_all()
@@ -1126,10 +1081,6 @@ class CatManager:
         self.listener = GlobalInputListener()
         self.listener.start()
 
-        self._security_watcher = SecurityWatcher()
-        self._security_watcher.threat_detected.connect(self._on_threat_detected)
-        self._security_watcher.start()
-
         self._tray: QSystemTrayIcon | None = None
         if QSystemTrayIcon.isSystemTrayAvailable():
             self._tray = QSystemTrayIcon(create_tray_icon(DEFAULT_CAT_ID))
@@ -1158,12 +1109,6 @@ class CatManager:
         autostart_act.setChecked(is_autostart_enabled())
         autostart_act.triggered.connect(self._toggle_autostart)
         menu.addAction(autostart_act)
-
-        test_alert_act = QAction("Test Meow Alert (Security)", menu)
-        test_alert_act.triggered.connect(
-            lambda: self._on_threat_detected("Antivirus", "Isolating threat!")
-        )
-        menu.addAction(test_alert_act)
 
         menu.addSeparator()
         quit_act = QAction("Quit All", menu)
@@ -1219,17 +1164,11 @@ class CatManager:
         else:
             self._refresh_tray()
 
-    def _on_threat_detected(self, source: str, detail: str) -> None:
-        play_meow()
-        for cat in self.cats:
-            cat.trigger_security_alert(source, detail)
-
     def quit_all(self) -> None:
         for cat in list(self.cats):
             cat.close()
         self.cats.clear()
         self.listener.stop()
-        self._security_watcher.stop()
         if self._tray:
             self._tray.hide()
         app = QApplication.instance()

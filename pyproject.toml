@@ -22,4 +22,4 @@ Repository = "https://github.com/adjieputnug/pixel-desk-cat"
 pixel-desk-cat = "main:main"
 
 [tool.setuptools]
-py-modules = ["main", "cat_widget", "sprites", "input_listener", "window_tracker", "security_watcher"]
+py-modules = ["main", "cat_widget", "sprites", "input_listener", "window_tracker"]
