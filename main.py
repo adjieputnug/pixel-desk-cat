@@ -9,7 +9,7 @@ import sys
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QApplication
 
-from cat_widget import CatManager
+from cat_widget import CatManager, load_config
 from sprites import CAT_MODEL_IDS
 
 
@@ -22,6 +22,14 @@ def parse_args() -> argparse.Namespace:
         choices=CAT_MODEL_IDS,
         default=None,
         help="Cat model (overrides saved preference).",
+    )
+    parser.add_argument(
+        "--cats",
+        default=None,
+        help=(
+            "Comma-separated list of cat models to launch at startup "
+            f"(e.g. white_calico,black). Valid IDs: {', '.join(CAT_MODEL_IDS)}."
+        ),
     )
     parser.add_argument(
         "--mode",
@@ -39,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--count",
         type=int,
-        default=1,
+        default=None,
         help="Number of cats to launch at startup (1-10, default: 1).",
     )
     return parser.parse_args()
@@ -47,7 +55,24 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    count = max(1, min(10, args.count))
+
+    selected_cats: list[str] | None = None
+    if args.cats is not None:
+        raw_ids = [item.strip() for item in args.cats.split(",") if item.strip()]
+        invalid = [cid for cid in raw_ids if cid not in CAT_MODEL_IDS]
+        if invalid:
+            raise SystemExit(
+                f"Invalid cat model(s): {', '.join(invalid)}. "
+                f"Valid IDs: {', '.join(CAT_MODEL_IDS)}"
+            )
+        if raw_ids:
+            selected_cats = raw_ids[:10]
+    elif args.cat is None and args.count is None:
+        cfg_cats = load_config().get("cats")
+        if isinstance(cfg_cats, list):
+            valid_cfg_cats = [cid for cid in cfg_cats if cid in CAT_MODEL_IDS]
+            if valid_cfg_cats:
+                selected_cats = valid_cfg_cats[:10]
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(True)
@@ -60,11 +85,16 @@ def main() -> int:
     sig_timer.start(200)
     sig_timer.timeout.connect(lambda: None)
 
-    for i in range(count):
-        # First cat uses CLI/saved preference; extra cats pick distinct models
-        # unless the user explicitly passed --cat.
-        cid = args.cat if (args.cat is not None or i == 0) else None
-        manager.spawn_cat(cat_id=cid, mode=args.mode, scale=args.scale)
+    if selected_cats is not None:
+        for cid in selected_cats:
+            manager.spawn_cat(cat_id=cid, mode=args.mode, scale=args.scale)
+    else:
+        count = max(1, min(10, args.count if args.count is not None else 1))
+        for i in range(count):
+            # First cat uses CLI/saved preference; extra cats pick distinct models
+            # unless the user explicitly passed --cat.
+            cid = args.cat if (args.cat is not None or i == 0) else None
+            manager.spawn_cat(cat_id=cid, mode=args.mode, scale=args.scale)
 
     return app.exec_()
 
