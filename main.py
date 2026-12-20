@@ -32,12 +32,6 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--mode",
-        choices=("keyboard", "pet"),
-        default=None,
-        help="Initial mode: keyboard or pet (overrides saved preference).",
-    )
-    parser.add_argument(
         "--scale",
         type=int,
         choices=(2, 3, 4, 5),
@@ -87,14 +81,14 @@ def main() -> int:
 
     if selected_cats is not None:
         for cid in selected_cats:
-            manager.spawn_cat(cat_id=cid, mode=args.mode, scale=args.scale)
+            manager.spawn_cat(cat_id=cid, scale=args.scale)
     else:
         count = max(1, min(10, args.count if args.count is not None else 1))
         for i in range(count):
             # First cat uses CLI/saved preference; extra cats pick distinct models
             # unless the user explicitly passed --cat.
             cid = args.cat if (args.cat is not None or i == 0) else None
-            manager.spawn_cat(cat_id=cid, mode=args.mode, scale=args.scale)
+            manager.spawn_cat(cat_id=cid, scale=args.scale)
 
     return app.exec_()
 
