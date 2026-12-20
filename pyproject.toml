@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pixel-desk-cat"
-version = "1.7.0"
+version = "1.8.0"
 description = "Lightweight pixelated Desktop Pet & Keyboard Cat for Linux."
 readme = "README.md"
 license = { text = "MIT" }
@@ -22,4 +22,4 @@ Repository = "https://github.com/adjieputnug/pixel-desk-cat"
 pixel-desk-cat = "main:main"
 
 [tool.setuptools]
-py-modules = ["main", "cat_widget", "sprites", "input_listener", "window_tracker"]
+py-modules = ["main", "cat_widget", "sprites", "input_listener", "window_tracker", "security_watcher"]
