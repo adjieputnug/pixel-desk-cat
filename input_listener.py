@@ -44,6 +44,7 @@ class GlobalInputListener(QThread):
 
     key_pressed = pyqtSignal(str)
     mouse_pressed = pyqtSignal()
+    mouse_moved = pyqtSignal(int, int)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -76,14 +77,18 @@ class GlobalInputListener(QThread):
             try:
                 dev = evdev.InputDevice(path)
                 caps = dev.capabilities()
+                is_keyboard = False
+                is_mouse = False
                 if ecodes.EV_KEY in caps:
                     keys = caps[ecodes.EV_KEY]
                     is_keyboard = ecodes.KEY_A in keys or ecodes.KEY_SPACE in keys
                     is_mouse = ecodes.BTN_LEFT in keys
-                    if is_keyboard or is_mouse:
-                        devices.append(dev)
-                    else:
-                        dev.close()
+                has_rel_xy = False
+                if ecodes.EV_REL in caps:
+                    rels = caps[ecodes.EV_REL]
+                    has_rel_xy = ecodes.REL_X in rels or ecodes.REL_Y in rels
+                if is_keyboard or is_mouse or has_rel_xy:
+                    devices.append(dev)
                 else:
                     dev.close()
             except PermissionError:
@@ -144,7 +149,20 @@ class GlobalInputListener(QThread):
                     if dev is None:
                         continue
                     try:
+                        dx = 0
+                        dy = 0
                         for event in dev.read():
+                            if event.type == ecodes.EV_REL:
+                                if event.code == ecodes.REL_X:
+                                    dx += event.value
+                                elif event.code == ecodes.REL_Y:
+                                    dy += event.value
+                                continue
+                            if event.type == ecodes.EV_SYN and (dx != 0 or dy != 0):
+                                self.mouse_moved.emit(dx, dy)
+                                dx = 0
+                                dy = 0
+                                continue
                             # value == 1 means key/button down (ignore repeat/up)
                             if event.type != ecodes.EV_KEY or event.value != 1:
                                 continue
@@ -156,6 +174,8 @@ class GlobalInputListener(QThread):
                                 self.mouse_pressed.emit()
                             else:
                                 self.key_pressed.emit(self._classify_key(event.code))
+                        if dx != 0 or dy != 0:
+                            self.mouse_moved.emit(dx, dy)
                     except BlockingIOError:
                         continue
                     except OSError:
