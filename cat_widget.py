@@ -136,6 +136,7 @@ class CatWidget(QWidget):
         self.show_counter = bool(cfg.get("show_counter", True))
         self.jump_on_windows = bool(cfg.get("jump_on_windows", True))
         self.cursor_play = bool(cfg.get("cursor_play", False))
+        self.click_through = bool(cfg.get("click_through", True))
         self.tap_count = 0
 
         # Animation state
@@ -260,6 +261,7 @@ class CatWidget(QWidget):
                 "always_on_top": self.always_on_top,
                 "jump_on_windows": self.jump_on_windows,
                 "cursor_play": self.cursor_play,
+                "click_through": self.click_through,
             }
         )
 
@@ -288,6 +290,8 @@ class CatWidget(QWidget):
         flags = Qt.FramelessWindowHint | Qt.Tool
         if self.always_on_top:
             flags |= Qt.WindowStaysOnTopHint
+        if self.click_through:
+            flags |= Qt.WindowTransparentForInput
         was_visible = self.isVisible()
         self.setWindowFlags(flags)
         if was_visible:
@@ -1063,6 +1067,11 @@ class CatWidget(QWidget):
         cursor_act.triggered.connect(self._toggle_cursor_play)
         menu.addAction(cursor_act)
 
+        click_act = QAction("Click-Through (Pass Clicks)", menu, checkable=True)
+        click_act.setChecked(self.click_through)
+        click_act.triggered.connect(self._toggle_click_through)
+        menu.addAction(click_act)
+
         autostart_act = QAction("Run on Startup", menu, checkable=True)
         autostart_act.setChecked(is_autostart_enabled())
         autostart_act.triggered.connect(self._toggle_autostart)
@@ -1210,6 +1219,13 @@ class CatWidget(QWidget):
         self._save_preferences()
         self._apply_window_flags()
 
+    def _toggle_click_through(self, checked: bool) -> None:
+        self.click_through = checked
+        self._save_preferences()
+        self._apply_window_flags()
+        if self._manager is not None:
+            self._manager._refresh_tray()
+
     def quit_app(self) -> None:
         if self._manager is not None:
             self._manager.quit_all()
@@ -1274,6 +1290,11 @@ class CatManager:
         cursor_act.triggered.connect(self._toggle_cursor_play_all)
         menu.addAction(cursor_act)
 
+        click_act = QAction("Click-Through (Pass Clicks)", menu, checkable=True)
+        click_act.setChecked(all(c.click_through for c in self.cats) if self.cats else True)
+        click_act.triggered.connect(self._toggle_click_through_all)
+        menu.addAction(click_act)
+
         menu.addSeparator()
         quit_act = QAction("Quit All", menu)
         quit_act.triggered.connect(self.quit_all)
@@ -1287,6 +1308,13 @@ class CatManager:
     def _toggle_cursor_play_all(self, checked: bool) -> None:
         for cat in self.cats:
             cat._toggle_cursor_play(checked)
+        self._refresh_tray()
+
+    def _toggle_click_through_all(self, checked: bool) -> None:
+        for cat in self.cats:
+            cat.click_through = checked
+            cat._save_preferences()
+            cat._apply_window_flags()
         self._refresh_tray()
 
     def _refresh_tray(self) -> None:
