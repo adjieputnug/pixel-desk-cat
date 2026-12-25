@@ -1,8 +1,8 @@
 //! Pure-Rust Linux evdev global keyboard & mouse listener.
 //!
 //! Reads `/dev/input/event*` devices when the user has read permission (e.g.
-//! via the `input` group). Degrades gracefully when permission is denied so
-//! the caller can fall back to X11 `query_keymap()`.
+//! via the `input` group). Also emits relative mouse movement (`EV_REL`) for
+//! Wayland cursor tracking. Degrades gracefully when permission is denied.
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -15,9 +15,14 @@ pub enum InputKind {
     Right,
     Both,
     Mouse,
+    MouseMove(i32, i32),
 }
 
 const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
+const REL_X: u16 = 0;
+const REL_Y: u16 = 1;
+
 const KEY_ESC: u16 = 1;
 const KEY_1: u16 = 2;
 const KEY_5: u16 = 6;
@@ -69,7 +74,6 @@ fn classify_key(code: u16) -> InputKind {
 fn has_key_bit(words: &[u64], bit: u16) -> bool {
     let idx = (bit / 64) as usize;
     let off = bit % 64;
-    // Linux sysfs prints MSB word first, LSB word last.
     if idx >= words.len() {
         return false;
     }
@@ -111,10 +115,29 @@ pub fn start_evdev_listener(tx: Sender<InputKind>) -> bool {
             // 64-bit Linux struct input_event = 24 bytes:
             // [0..16] timeval, [16..18] type, [18..20] code, [20..24] value
             let mut buf = [0u8; 24];
+            let mut rel_x = 0i32;
+            let mut rel_y = 0i32;
             while file.read_exact(&mut buf).is_ok() {
                 let ev_type = u16::from_ne_bytes([buf[16], buf[17]]);
                 let code = u16::from_ne_bytes([buf[18], buf[19]]);
                 let value = i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]);
+
+                if ev_type == EV_REL {
+                    if code == REL_X {
+                        rel_x += value;
+                    } else if code == REL_Y {
+                        rel_y += value;
+                    }
+                    continue;
+                }
+
+                // Flush accumulated relative delta whenever a sync/non-rel event arrives
+                if rel_x != 0 || rel_y != 0 {
+                    let _ = tx_clone.send(InputKind::MouseMove(rel_x, rel_y));
+                    rel_x = 0;
+                    rel_y = 0;
+                }
+
                 if ev_type != EV_KEY || value != 1 {
                     continue;
                 }

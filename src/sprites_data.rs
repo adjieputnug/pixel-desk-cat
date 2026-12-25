@@ -1,4 +1,4 @@
-//! Auto-generated pixel-art sprite data from sprites.py
+//! Pixel-art sprite definitions for Pixel Desk Cat (7 cat models).
 #![allow(dead_code)]
 
 pub const CAT_MODELS: &[(&str, &str)] = &[

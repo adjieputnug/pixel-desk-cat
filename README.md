@@ -4,11 +4,11 @@
   <img src="assets/demo-v2.gif" alt="Pixel Desk Cat Demo" width="640">
 </p>
 
-A lightweight, pixelated **Desktop Pet & Keyboard Cat** for Linux built with Python 3 and PyQt5. Works on both **X11** and **Wayland** desktop environments across Linux distributions.
+An ultra-lightweight (~4 MB RAM), **100% pure Rust** pixelated **Keyboard Cat & Free-Roam Desktop Pet** for Linux (`x11rb` + `ksni`, zero Python/Qt runtime overhead). Works across Linux distributions on **X11** and **Wayland** (via XWayland + KWin Wayland scripting).
 
 ## Cat Models
 
-Switch between 7 built-in pixel-art cats anytime from the right-click menu or system tray icon (your choice is saved automatically in `~/.config/pixel-desk-cat/config.json`):
+Switch between 7 built-in pixel-art cats anytime from the system tray menu (your choice is saved automatically in `~/.config/pixel-desk-cat/config.json`):
 
 | ID | Name |
 | --- | --- |
@@ -22,12 +22,12 @@ Switch between 7 built-in pixel-art cats anytime from the right-click menu or sy
 
 ## Features
 
-- **Unified Keyboard Cat & Free Roam:** Starts behind a mini pixel desk and keyboard, tapping paws as you type (both paws on `Space`/`Enter`), blinking, and counting session taps. After 30 seconds idle, it automatically enters **Free Roam** — walking, playing solo (**zoomies** & mini-hops), **jumping onto & perching on open windows/dialogs**, and interacting with other cats — then **runs back fast to its desk** the moment you start typing or clicking again (full nap after 10 minutes).
-- **Tray-only overlay:** Runs quietly in the system tray without cluttering your taskbar or pager.
-- **Interactive:** Left-click to pet (happy face + floating pixel heart), drag to reposition anywhere, or right-click / use the system tray icon to change cat model, scale (`2x`–`5x`), tap counter, `Always on Top`, `Jump on Windows`, `Run on Startup`, or quit.
-- **Multi-Cat Chaos Play:** Spawn multiple cats on screen at once (sharing a single global input listener & tray icon) via **Add Cat** / **Remove This Cat** in the right-click or tray menu, `--count N`, or `--cats model1,model2`. Multiple cats interact with chases, fleeing, and collision bounces with comic bubbles.
-- **Persistent preferences:** Automatically remembers your selected cat model, mode, scale, and display options.
-- **Wayland & X11 friendly:** `run.sh` defaults `QT_QPA_PLATFORM=xcb` on Wayland sessions so window positioning works reliably.
+- **Unified Keyboard Cat & Free Roam:** Starts behind a mini pixel desk and keyboard, tapping paws as you type (both paws on `Space`/`Enter`), blinking, and counting session taps. After 30 seconds idle (or anytime with **Always Free Roam** enabled), it enters **Free Roam** — walking in 2D, running (**Run** & **Zoomies**), doing mini-hops, **jumping onto & perching on open windows/dialogs** (`wmctrl` + KDE KWin Wayland), and **running back fast to its desk** when typing or clicking resumes (full nap after 10 minutes).
+- **Multi-Cat Chaos & Tom & Jerry Fight Cloud:** Spawn multiple cats at once via **Add Cat** / **Remove Last Cat**, `--count N`, or `--cats model1,model2`. When roaming cats collide, they swirl into a cartoon **Tom & Jerry dust cloud** (`POW!`, `BAM!`, `BONK!`, `WHACK!`, `RUSUH!`) before bursting apart into chase/flee!
+- **Cursor Play:** Toggle **Cursor Play** in the tray menu to make your cats chase your mouse cursor in 2D across the screen and celebrate when catching it.
+- **Click-Through (Pass Clicks):** Enabled by default (`Click-Through (Pass Clicks)`) using X11 input shape so mouse clicks pass cleanly to apps underneath; toggle it off anytime in the tray if you want to drag or click-to-pet directly.
+- **Tray-Only & Single-Instance:** Runs quietly in the system tray (`ksni`) without cluttering the taskbar or pager, and uses a single-instance lock (`$XDG_RUNTIME_DIR/pixel-desk-cat.lock`) to prevent duplicate processes.
+- **Persistent preferences:** Saves your selected cat model, `"cats"` list, scale (`2x`–`5x`), and toggles in `~/.config/pixel-desk-cat/config.json`.
 
 ## Installation
 
@@ -39,10 +39,10 @@ chmod +x installer.sh
 ```
 
 `installer.sh` automatically handles everything across Linux distributions:
-- Detects your package manager (`apt`, `dnf`, `pacman`, `zypper`, `xbps-install`, or `apk`) and installs any missing dependencies (`python3`, `PyQt5`, `evdev`, `wmctrl`) — skips `sudo` if already installed.
-- Sets up a local `.venv` (reusing system packages and falling back to `pip` if needed).
-- Generates the pixel-cat icon and registers the **Pixel Desk Cat** Start Menu shortcut, then refreshes desktop caches.
-- Enables **Start on Login** automatically via `~/.config/autostart/pixel-desk-cat.desktop` (you can toggle **Run on Startup** on/off anytime from the system tray icon or right-click menu).
+- Detects your package manager (`apt-get`, `dnf`, `pacman`, `zypper`, `xbps-install`, or `apk`) and installs `cargo`, `rustc`, and `wmctrl` if missing — skips `sudo` if already installed.
+- Builds the optimized Rust binary (`cargo build --release`).
+- Exports the `64x64` pixel-cat icon directly from Rust, registers the **Pixel Desk Cat** Start Menu shortcut, and refreshes desktop caches.
+- Enables **Start on Login** via `~/.config/autostart/pixel-desk-cat.desktop` (toggle **Run on Startup** on/off anytime from the system tray).
 
 ## Usage
 
@@ -54,20 +54,17 @@ Optional CLI flags (override saved preferences):
 
 ```bash
 ./run.sh --cat black_calico --scale 4
-./run.sh --cat white_gray --scale 3
 ./run.sh --count 3
 ./run.sh --cats orange_white,black_calico,white_gray
 ```
 
 You can also store a `"cats"` list in `~/.config/pixel-desk-cat/config.json` (e.g. `"cats": ["orange_white", "black_calico"]`) to automatically launch your favorite cats together whenever `--cat` and `--count` are not specified.
 
-## Enabling Global Keyboard Detection (Wayland & X11)
+## Enabling Global Keyboard & Cursor Detection (Wayland & X11)
 
-Global keystroke and mouse-click detection uses Linux `evdev` (`/dev/input/event*`). By default, only users in the `input` group have read access.
+Global keystroke, click, and relative cursor detection uses Linux `evdev` (`/dev/input/event*`) with automatic X11 fallback. By default, only users in the `input` group have read access to `/dev/input/event*`.
 
-Without `input` group access, the app still runs normally (Desktop Pet roaming, click-to-pet, drag, and keyboard animation when the cat window has focus).
-
-To enable global detection while using other applications:
+To enable full global detection on Wayland while using other applications:
 
 ```bash
 sudo usermod -aG input $USER

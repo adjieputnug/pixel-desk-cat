@@ -3,13 +3,14 @@
 
 mod input_evdev;
 mod pixel_font;
+mod png_icon;
 mod sprites_data;
+mod window_tracker;
 
 use std::collections::HashSet;
 use std::env;
-use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,13 +20,16 @@ use ksni::{Icon, MenuItem, ToolTip};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use x11rb::connection::Connection;
+use x11rb::protocol::shape::{self, ConnectionExt as ShapeExt};
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 use x11rb::wrapper::ConnectionExt as _;
 
 use input_evdev::{start_evdev_listener, InputKind};
 use pixel_font::{badge_width, draw_badge};
+use png_icon::write_rgba_png;
 use sprites_data::*;
+use window_tracker::{Ledge, WindowTracker};
 
 const OVERLAY_RESERVE_PX: usize = 36;
 const IDLE_ROAM_TIMEOUT_SEC: u64 = 30;
@@ -82,6 +86,12 @@ struct CatConfig {
     always_on_top: bool,
     #[serde(default = "default_true")]
     jump_on_windows: bool,
+    #[serde(default = "default_true")]
+    click_through: bool,
+    #[serde(default)]
+    cursor_play: bool,
+    #[serde(default)]
+    always_roam: bool,
 }
 
 fn default_cat() -> String {
@@ -102,6 +112,9 @@ impl Default for CatConfig {
             show_counter: true,
             always_on_top: true,
             jump_on_windows: true,
+            click_through: true,
+            cursor_play: false,
+            always_roam: false,
         }
     }
 }
@@ -143,7 +156,12 @@ fn set_autostart_enabled(enabled: bool) {
     if enabled {
         let exe_dir = env::current_exe()
             .ok()
-            .and_then(|p| p.parent().and_then(|t| t.parent()).and_then(|r| r.parent()).map(|p| p.to_path_buf()))
+            .and_then(|p| {
+                p.parent()
+                    .and_then(|t| t.parent())
+                    .and_then(|r| r.parent())
+                    .map(|p| p.to_path_buf())
+            })
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let run_sh = exe_dir.join("run.sh");
         let exec_target = if run_sh.is_file() {
@@ -173,6 +191,22 @@ fn set_autostart_enabled(enabled: bool) {
     } else if path.exists() {
         let _ = fs::remove_file(path);
     }
+}
+
+fn acquire_single_instance_lock() -> Option<File> {
+    let runtime_dir = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    let lock_path = PathBuf::from(runtime_dir).join("pixel-desk-cat.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    if file.try_lock().is_err() {
+        return None;
+    }
+    Some(file)
 }
 
 fn load_config_raw() -> (CatConfig, Vec<String>, Map<String, Value>) {
@@ -215,53 +249,13 @@ fn save_config(cfg: &CatConfig) {
     map.insert("show_counter".into(), Value::Bool(cfg.show_counter));
     map.insert("always_on_top".into(), Value::Bool(cfg.always_on_top));
     map.insert("jump_on_windows".into(), Value::Bool(cfg.jump_on_windows));
+    map.insert("click_through".into(), Value::Bool(cfg.click_through));
+    map.insert("cursor_play".into(), Value::Bool(cfg.cursor_play));
+    map.insert("always_roam".into(), Value::Bool(cfg.always_roam));
 
     if let Ok(json) = serde_json::to_string_pretty(&map) {
         let _ = fs::write(path, json + "\n");
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Ledge {
-    x: i32,
-    y: i32,
-    w: i32,
-}
-
-fn get_window_ledges() -> Vec<Ledge> {
-    let Ok(out) = Command::new("wmctrl").arg("-lG").output() else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut ledges = Vec::new();
-    for line in stdout.lines() {
-        let mut parts = line.split_whitespace();
-        let _wid = parts.next();
-        let Some(desktop) = parts.next() else { continue };
-        let Some(xs) = parts.next() else { continue };
-        let Some(ys) = parts.next() else { continue };
-        let Some(ws) = parts.next() else { continue };
-        let _hs = parts.next();
-        let _host = parts.next();
-        let title: String = parts.collect::<Vec<_>>().join(" ");
-        if desktop == "-1" {
-            continue;
-        }
-        if title.to_ascii_lowercase().contains("pixel desk cat") {
-            continue;
-        }
-        let (Ok(x), Ok(y), Ok(w)) = (xs.parse::<i32>(), ys.parse::<i32>(), ws.parse::<i32>()) else {
-            continue;
-        };
-        if y < 80 || w < 120 {
-            continue;
-        }
-        ledges.push(Ledge { x, y, w });
-    }
-    ledges
 }
 
 fn parse_hex(s: &str) -> (u8, u8, u8) {
@@ -330,6 +324,100 @@ fn blit_grid_bgra(
     }
 }
 
+#[inline]
+fn put_premul(buf: &mut [u8], bw: usize, bh: usize, x: i32, y: i32, rgba: (u8, u8, u8, u8)) {
+    if x < 0 || y < 0 {
+        return;
+    }
+    let (ux, uy) = (x as usize, y as usize);
+    if ux >= bw || uy >= bh {
+        return;
+    }
+    let idx = (uy * bw + ux) * 4;
+    let a = rgba.3 as u16;
+    buf[idx] = ((rgba.2 as u16 * a) / 255) as u8;
+    buf[idx + 1] = ((rgba.1 as u16 * a) / 255) as u8;
+    buf[idx + 2] = ((rgba.0 as u16 * a) / 255) as u8;
+    buf[idx + 3] = rgba.3;
+}
+
+fn fill_circle(
+    buf: &mut [u8],
+    bw: usize,
+    bh: usize,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    rgba: (u8, u8, u8, u8),
+) {
+    let r2 = radius * radius;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            if dx * dx + dy * dy <= r2 {
+                put_premul(buf, bw, bh, cx + dx, cy + dy, rgba);
+            }
+        }
+    }
+}
+
+/// Draw a classic Tom & Jerry cartoon fight dust cloud with swirling puffs & comic word.
+fn draw_fight_cloud(
+    buf: &mut [u8],
+    bw: usize,
+    bh: usize,
+    tick: u64,
+    word: &str,
+) {
+    let cx = (bw as i32) / 2;
+    let cy = OVERLAY_RESERVE_PX as i32 + ((bh as i32 - OVERLAY_RESERVE_PX as i32) / 2);
+    let base_r = ((bw.min(bh) as i32) / 4).max(16);
+
+    // Outer puff ring rotating slightly with tick
+    let puffs: [(i32, i32, i32); 7] = [
+        (0, 0, base_r + 6),
+        (-base_r, -4, base_r - 2),
+        (base_r, -4, base_r - 2),
+        (-base_r / 2, -base_r + 2, base_r - 3),
+        (base_r / 2, -base_r + 2, base_r - 3),
+        (-base_r / 2, base_r - 2, base_r - 3),
+        (base_r / 2, base_r - 2, base_r - 3),
+    ];
+    let wobble = if tick % 4 < 2 { 2 } else { -2 };
+
+    // Dark outline behind puffs
+    for &(ox, oy, r) in &puffs {
+        fill_circle(buf, bw, bh, cx + ox + wobble, cy + oy, r + 2, (43, 33, 30, 245));
+    }
+    // Warm cream cloud fill
+    for &(ox, oy, r) in &puffs {
+        fill_circle(buf, bw, bh, cx + ox + wobble, cy + oy, r, (255, 246, 224, 245));
+    }
+    // Inner light puff highlights
+    fill_circle(buf, bw, bh, cx - 4 + wobble, cy - 4, base_r / 2, (255, 255, 255, 255));
+    // Flying cartoon stars/dots
+    let sx = if tick % 6 < 3 { -base_r - 8 } else { base_r + 8 };
+    let sy = if tick % 8 < 4 { -base_r / 2 } else { base_r / 2 };
+    fill_circle(buf, bw, bh, cx + sx, cy + sy, 4, (255, 200, 60, 255));
+    fill_circle(buf, bw, bh, cx - sx, cy - sy, 3, (255, 95, 95, 255));
+
+    // Comic impact word badge centered on the fight cloud
+    let tw = badge_width(word, 1);
+    let bx = (cx - tw / 2).max(2);
+    let by = (cy - 7).max(4);
+    draw_badge(
+        buf,
+        bw,
+        bh,
+        bx,
+        by,
+        word,
+        (210, 46, 46, 245),
+        (255, 214, 70, 255),
+        (255, 252, 240),
+        1,
+    );
+}
+
 fn render_tray_icon(cat_id: &str) -> Icon {
     let grid = TRAY_ICON_GRID;
     let gh = grid.len();
@@ -361,12 +449,49 @@ fn render_tray_icon(cat_id: &str) -> Icon {
     }
 }
 
+fn export_icon_png(path: &Path, cat_id: &str) -> std::io::Result<()> {
+    let grid = TRAY_ICON_GRID;
+    let scale = 2usize;
+    let w = 64usize;
+    let h = 64usize;
+    let y_off = 8usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    for (gy, row) in grid.iter().enumerate() {
+        for (gx, &ch) in row.as_bytes().iter().enumerate() {
+            let Some((r, g, b)) = lookup_color(cat_id, ch) else {
+                continue;
+            };
+            for sy in 0..scale {
+                let y = y_off + gy * scale + sy;
+                if y >= h {
+                    continue;
+                }
+                for sx in 0..scale {
+                    let x = gx * scale + sx;
+                    if x >= w {
+                        continue;
+                    }
+                    let idx = (y * w + x) * 4;
+                    rgba[idx] = r;
+                    rgba[idx + 1] = g;
+                    rgba[idx + 2] = b;
+                    rgba[idx + 3] = 255;
+                }
+            }
+        }
+    }
+    write_rgba_png(path, w as u32, h as u32, &rgba)
+}
+
 enum TrayCmd {
     PetAll,
     SetCat(String),
     AddCat(Option<String>),
     RemoveLastCat,
     SetScale(u16),
+    ToggleAlwaysRoam(bool),
+    ToggleCursorPlay(bool),
+    ToggleClickThrough(bool),
     ToggleCounter(bool),
     ResetCounter,
     ToggleAlwaysOnTop(bool),
@@ -515,6 +640,50 @@ impl ksni::Tray for CatTray {
             }
             .into(),
             CheckmarkItem {
+                label: "Always Free Roam".into(),
+                checked: self.cfg.always_roam,
+                activate: Box::new(|this: &mut Self, _| {
+                    this.cfg.always_roam = !this.cfg.always_roam;
+                    let _ = this.tx.send(TrayCmd::ToggleAlwaysRoam(this.cfg.always_roam));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "Cursor Play".into(),
+                checked: self.cfg.cursor_play,
+                activate: Box::new(|this: &mut Self, _| {
+                    this.cfg.cursor_play = !this.cfg.cursor_play;
+                    let _ = this.tx.send(TrayCmd::ToggleCursorPlay(this.cfg.cursor_play));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "Click-Through (Pass Clicks)".into(),
+                checked: self.cfg.click_through,
+                activate: Box::new(|this: &mut Self, _| {
+                    this.cfg.click_through = !this.cfg.click_through;
+                    let _ = this
+                        .tx
+                        .send(TrayCmd::ToggleClickThrough(this.cfg.click_through));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "Jump on Windows".into(),
+                checked: self.cfg.jump_on_windows,
+                activate: Box::new(|this: &mut Self, _| {
+                    this.cfg.jump_on_windows = !this.cfg.jump_on_windows;
+                    let _ = this
+                        .tx
+                        .send(TrayCmd::ToggleJumpOnWindows(this.cfg.jump_on_windows));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
                 label: "Show Tap Counter".into(),
                 checked: self.cfg.show_counter,
                 activate: Box::new(|this: &mut Self, _| {
@@ -538,16 +707,6 @@ impl ksni::Tray for CatTray {
                 activate: Box::new(|this: &mut Self, _| {
                     this.cfg.always_on_top = !this.cfg.always_on_top;
                     let _ = this.tx.send(TrayCmd::ToggleAlwaysOnTop(this.cfg.always_on_top));
-                }),
-                ..Default::default()
-            }
-            .into(),
-            CheckmarkItem {
-                label: "Jump on Windows".into(),
-                checked: self.cfg.jump_on_windows,
-                activate: Box::new(|this: &mut Self, _| {
-                    this.cfg.jump_on_windows = !this.cfg.jump_on_windows;
-                    let _ = this.tx.send(TrayCmd::ToggleJumpOnWindows(this.cfg.jump_on_windows));
                 }),
                 ..Default::default()
             }
@@ -626,6 +785,20 @@ fn set_window_hints(conn: &impl Connection, win: Window, always_on_top: bool) {
     }
 }
 
+fn apply_click_through(conn: &impl Connection, win: Window, w: u16, h: u16, click_through: bool) {
+    if click_through {
+        let _ = conn.shape_rectangles(shape::SO::SET, shape::SK::INPUT, ClipOrdering::UNSORTED, win, 0, 0, &[]);
+    } else {
+        let rect = Rectangle {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        let _ = conn.shape_rectangles(shape::SO::SET, shape::SK::INPUT, ClipOrdering::UNSORTED, win, 0, 0, &[rect]);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PetState {
     Sit,
@@ -638,9 +811,11 @@ enum PetState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlayMode {
     None,
+    Run,
     Zoomies,
     Chase,
     Flee,
+    Cursor,
 }
 
 struct CatEntity {
@@ -657,7 +832,7 @@ struct CatEntity {
     last_activity: Instant,
     happy_until: Option<Instant>,
     tap_until: Option<Instant>,
-    tap_side: u8, // 0=left, 1=right, 2=both
+    tap_side: u8,
     last_paw: u8,
 
     idle_roaming: bool,
@@ -666,7 +841,8 @@ struct CatEntity {
     is_sleeping: bool,
 
     pet_state: PetState,
-    pet_dir: i32, // 1=right, -1=left
+    pet_dir: i32,
+    roam_vy: i32,
     state_until: Instant,
 
     current_ledge: Option<Ledge>,
@@ -682,6 +858,13 @@ struct CatEntity {
     play_bubble_text: &'static str,
     play_bubble_ticks: u32,
     chaos_cooldown_until: Instant,
+    cursor_catch_until: Instant,
+
+    // Tom & Jerry cartoon fight cloud state
+    fight_ticks: u32,
+    fight_center: (i32, i32),
+    fight_word: &'static str,
+    fight_opponent: Option<usize>,
 
     dragging: bool,
     moved_during_drag: bool,
@@ -698,12 +881,12 @@ impl CatEntity {
         visual: Visualid,
         cmap: Colormap,
         cat_id: String,
-        scale: u16,
-        always_on_top: bool,
+        cfg: &CatConfig,
         offset_x: i32,
         rng: &mut Rng,
     ) -> Option<Self> {
-        let (w, h) = win_dims(scale, false);
+        let start_roam = cfg.always_roam || cfg.cursor_play;
+        let (w, h) = win_dims(cfg.scale, start_roam);
         let max_x = (screen.width_in_pixels as i32 - w as i32).max(0);
         let win_x = (screen.width_in_pixels as i32 - w as i32 - 32 - offset_x).clamp(0, max_x);
         let win_y = (screen.height_in_pixels as i32 - h as i32 - 56).max(0);
@@ -740,7 +923,8 @@ impl CatEntity {
             AtomEnum::STRING,
             b"Pixel Desk Cat",
         );
-        set_window_hints(conn, win, always_on_top);
+        set_window_hints(conn, win, cfg.always_on_top);
+        apply_click_through(conn, win, w, h, cfg.click_through);
         let _ = conn.map_window(win);
         let gc = conn.generate_id().ok()?;
         let _ = conn.create_gc(gc, win, &CreateGCAux::new());
@@ -750,7 +934,7 @@ impl CatEntity {
             win,
             gc,
             cat_id,
-            scale,
+            scale: cfg.scale,
             win_x,
             win_y,
             w,
@@ -761,12 +945,13 @@ impl CatEntity {
             tap_until: None,
             tap_side: 0,
             last_paw: 1,
-            idle_roaming: false,
+            idle_roaming: start_roam,
             returning_to_desk: false,
-            desk_pos: None,
+            desk_pos: Some((win_x, win_y)),
             is_sleeping: false,
-            pet_state: PetState::Sit,
+            pet_state: if start_roam { PetState::Walk } else { PetState::Sit },
             pet_dir: 1,
+            roam_vy: 0,
             state_until: now + Duration::from_secs_f64(rng.range_f64(2.5, 5.0)),
             current_ledge: None,
             jump_start: (win_x, win_y),
@@ -775,11 +960,16 @@ impl CatEntity {
             jump_step: 0,
             jump_total_steps: 16,
             fall_vy: 0.0,
-            play_mode: PlayMode::None,
+            play_mode: if cfg.cursor_play { PlayMode::Cursor } else { PlayMode::None },
             play_target_idx: None,
             play_bubble_text: "",
             play_bubble_ticks: 0,
             chaos_cooldown_until: now,
+            cursor_catch_until: now,
+            fight_ticks: 0,
+            fight_center: (win_x, win_y),
+            fight_word: "POW!",
+            fight_opponent: None,
             dragging: false,
             moved_during_drag: false,
             drag_start_root: (0, 0),
@@ -788,7 +978,7 @@ impl CatEntity {
         })
     }
 
-    fn resize_if_needed(&mut self, conn: &impl Connection) {
+    fn resize_if_needed(&mut self, conn: &impl Connection, click_through: bool) {
         let (nw, nh) = win_dims(self.scale, self.idle_roaming);
         if nw != self.w || nh != self.h {
             self.w = nw;
@@ -799,6 +989,7 @@ impl CatEntity {
                     .width(nw as u32)
                     .height(nh as u32),
             );
+            apply_click_through(conn, self.win, nw, nh, click_through);
         }
     }
 
@@ -810,12 +1001,18 @@ impl CatEntity {
         }
     }
 
-    fn wake_up(&mut self, conn: &impl Connection) {
+    fn wake_up(&mut self, conn: &impl Connection, cfg: &CatConfig) {
         self.last_activity = Instant::now();
         self.is_sleeping = false;
-        self.play_mode = PlayMode::None;
+        self.play_mode = if cfg.cursor_play { PlayMode::Cursor } else { PlayMode::None };
         self.play_target_idx = None;
         self.play_bubble_ticks = 0;
+        self.fight_ticks = 0;
+        self.fight_opponent = None;
+
+        if cfg.always_roam || cfg.cursor_play {
+            return;
+        }
         if self.idle_roaming && !self.returning_to_desk {
             if let Some((dx, _)) = self.desk_pos {
                 self.returning_to_desk = true;
@@ -827,13 +1024,13 @@ impl CatEntity {
                 self.idle_roaming = false;
                 self.current_ledge = None;
                 self.pet_state = PetState::Sit;
-                self.resize_if_needed(conn);
+                self.resize_if_needed(conn, cfg.click_through);
             }
         }
     }
 
-    fn trigger_tap(&mut self, conn: &impl Connection, kind: InputKind) {
-        self.wake_up(conn);
+    fn trigger_tap(&mut self, conn: &impl Connection, kind: InputKind, cfg: &CatConfig) {
+        self.wake_up(conn, cfg);
         self.tap_count += 1;
         match kind {
             InputKind::Both => self.tap_side = 2,
@@ -849,12 +1046,13 @@ impl CatEntity {
                 self.last_paw = 1 - self.last_paw;
                 self.tap_side = self.last_paw;
             }
+            InputKind::MouseMove(_, _) => return,
         }
         self.tap_until = Some(Instant::now() + Duration::from_millis(TAP_RESET_MS));
     }
 
-    fn pet(&mut self, conn: &impl Connection) {
-        self.wake_up(conn);
+    fn pet(&mut self, conn: &impl Connection, cfg: &CatConfig) {
+        self.wake_up(conn, cfg);
         let now = Instant::now();
         self.happy_until = Some(now + Duration::from_millis(HAPPY_DURATION_MS));
         if self.idle_roaming {
@@ -882,49 +1080,57 @@ impl CatEntity {
         } else {
             let max_tx = (screen_w - self.w as i32).max(0);
             tx = tx.clamp(0, max_tx);
-            floor_y
+            self.win_y.min(floor_y)
         };
         self.start_jump_to((tx, ty), self.current_ledge, 10);
     }
 
-    fn start_random_jump(
+    fn start_roam_jump(
         &mut self,
         ledges: &[Ledge],
         screen_w: i32,
+        screen_h: i32,
         floor_y: i32,
+        jump_on_windows: bool,
         rng: &mut Rng,
     ) -> bool {
-        if self.current_ledge.is_none() {
-            if ledges.is_empty() {
-                return false;
-            }
-            let idx = (rng.next_u64() as usize) % ledges.len();
-            let ledge = ledges[idx];
-            let max_tx = ledge.x.max(ledge.x + ledge.w - self.w as i32);
-            let tx = rng.range_i32(ledge.x, max_tx);
-            let ty = ledge.y - self.h as i32 + 8;
-            self.start_jump_to((tx, ty), Some(ledge), 16);
-            true
-        } else {
-            let others: Vec<Ledge> = ledges
-                .iter()
-                .copied()
-                .filter(|l| Some(*l) != self.current_ledge)
-                .collect();
-            if !others.is_empty() && rng.f64() < 0.5 {
-                let idx = (rng.next_u64() as usize) % others.len();
-                let ledge = others[idx];
-                let max_tx = ledge.x.max(ledge.x + ledge.w - self.w as i32);
-                let tx = rng.range_i32(ledge.x, max_tx);
-                let ty = ledge.y - self.h as i32 + 8;
-                self.start_jump_to((tx, ty), Some(ledge), 16);
+        let max_tx = (screen_w - self.w as i32).max(0);
+        let min_y = 60.min(floor_y);
+
+        // 55% chance to jump onto/between open windows & dialogs when enabled
+        if jump_on_windows && !ledges.is_empty() && rng.f64() < 0.55 {
+            let pool: Vec<Ledge> = if self.current_ledge.is_some() {
+                ledges
+                    .iter()
+                    .copied()
+                    .filter(|l| Some(*l) != self.current_ledge)
+                    .collect()
             } else {
-                let max_tx = (screen_w - self.w as i32).max(0);
-                let tx = rng.range_i32(0, max_tx);
-                self.start_jump_to((tx, floor_y), None, 16);
+                ledges.to_vec()
+            };
+            if let Some(&ledge) = if pool.is_empty() {
+                ledges.first()
+            } else {
+                Some(&pool[(rng.next_u64() as usize) % pool.len()])
+            } {
+                let l_max_x = ledge.x.max(ledge.x + ledge.w - self.w as i32);
+                let tx = rng.range_i32(ledge.x, l_max_x);
+                let ty = (ledge.y - self.h as i32 + 8).max(0);
+                self.start_jump_to((tx, ty), Some(ledge), 16);
+                return true;
             }
-            true
         }
+
+        // Otherwise jump to a 2D spot across the screen (or back down to floor)
+        let _ = screen_h;
+        let tx = rng.range_i32(0, max_tx);
+        let ty = if rng.f64() < 0.45 {
+            floor_y
+        } else {
+            rng.range_i32(min_y, floor_y)
+        };
+        self.start_jump_to((tx, ty), None, 16);
+        true
     }
 }
 
@@ -964,24 +1170,20 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
     for (idx, cid) in startup_cats.into_iter().enumerate() {
         let offset_x = ((idx as i32) * 150) % 900;
         if let Some(cat) = CatEntity::spawn(
-            &conn,
-            screen,
-            depth,
-            visual,
-            cmap,
-            cid,
-            cfg.scale,
-            cfg.always_on_top,
-            offset_x,
-            &mut rng,
+            &conn, screen, depth, visual, cmap, cid, &cfg, offset_x, &mut rng,
         ) {
             cats.push(cat);
         }
     }
     let _ = conn.flush();
 
-    let mut prev_keymap = [0u8; 32];
+    let mut tracker = WindowTracker::new();
     let mut cached_ledges: Vec<Ledge> = Vec::new();
+    let mut prev_keymap = [0u8; 32];
+    let screen_w = screen.width_in_pixels as i32;
+    let screen_h = screen.height_in_pixels as i32;
+    let mut tracked_cursor = (screen_w / 2, screen_h / 2);
+    let mut last_x11_cursor = tracked_cursor;
     let mut tick: u64 = 0;
 
     loop {
@@ -989,7 +1191,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             match cmd {
                 TrayCmd::PetAll => {
                     for c in &mut cats {
-                        c.pet(&conn);
+                        c.pet(&conn, &cfg);
                     }
                 }
                 TrayCmd::SetCat(id) => {
@@ -1004,16 +1206,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         let cid = opt_id.unwrap_or_else(|| pick_distinct_cat(&cats, &mut rng));
                         let offset_x = ((cats.len() as i32) * 150) % 900;
                         if let Some(cat) = CatEntity::spawn(
-                            &conn,
-                            screen,
-                            depth,
-                            visual,
-                            cmap,
-                            cid,
-                            cfg.scale,
-                            cfg.always_on_top,
-                            offset_x,
-                            &mut rng,
+                            &conn, screen, depth, visual, cmap, cid, &cfg, offset_x, &mut rng,
                         ) {
                             cats.push(cat);
                         }
@@ -1031,7 +1224,59 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     cfg.scale = s;
                     for c in &mut cats {
                         c.scale = s;
-                        c.resize_if_needed(&conn);
+                        c.resize_if_needed(&conn, cfg.click_through);
+                    }
+                    save_config(&cfg);
+                }
+                TrayCmd::ToggleAlwaysRoam(val) => {
+                    cfg.always_roam = val;
+                    let now = Instant::now();
+                    for c in &mut cats {
+                        c.last_activity = now;
+                        c.is_sleeping = false;
+                        if val {
+                            c.desk_pos = Some((c.win_x, c.win_y));
+                            c.idle_roaming = true;
+                            c.returning_to_desk = false;
+                            c.pet_state = PetState::Walk;
+                            c.resize_if_needed(&conn, cfg.click_through);
+                        } else if !cfg.cursor_play {
+                            c.wake_up(&conn, &cfg);
+                        }
+                    }
+                    save_config(&cfg);
+                }
+                TrayCmd::ToggleCursorPlay(val) => {
+                    cfg.cursor_play = val;
+                    let now = Instant::now();
+                    for c in &mut cats {
+                        c.last_activity = now;
+                        c.is_sleeping = false;
+                        if val {
+                            if !c.idle_roaming {
+                                c.desk_pos = Some((c.win_x, c.win_y));
+                                c.idle_roaming = true;
+                                c.resize_if_needed(&conn, cfg.click_through);
+                            }
+                            c.returning_to_desk = false;
+                            c.current_ledge = None;
+                            c.play_mode = PlayMode::Cursor;
+                            c.pet_state = PetState::Walk;
+                            c.play_bubble_text = "CURSOR!";
+                            c.play_bubble_ticks = 24;
+                        } else {
+                            c.play_mode = PlayMode::None;
+                            if !cfg.always_roam {
+                                c.wake_up(&conn, &cfg);
+                            }
+                        }
+                    }
+                    save_config(&cfg);
+                }
+                TrayCmd::ToggleClickThrough(val) => {
+                    cfg.click_through = val;
+                    for c in &cats {
+                        apply_click_through(&conn, c.win, c.w, c.h, val);
                     }
                     save_config(&cfg);
                 }
@@ -1068,7 +1313,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             }
         }
 
-        // Handle X11 mouse drag & click-to-pet events per cat window
+        // Handle X11 mouse drag & click-to-pet events (when click_through is off)
         while let Ok(Some(ev)) = conn.poll_for_event() {
             match ev {
                 Event::ButtonPress(bp) if bp.detail == 1 => {
@@ -1090,17 +1335,16 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     }
                 }
                 Event::ButtonRelease(br) if br.detail == 1 => {
-                    let screen_h = screen.height_in_pixels as i32;
                     if let Some(c) = cats.iter_mut().find(|c| c.win == br.event && c.dragging) {
                         c.dragging = false;
                         if !c.moved_during_drag {
-                            c.pet(&conn);
+                            c.pet(&conn, &cfg);
                         } else if c.idle_roaming {
                             c.current_ledge = None;
                             let floor_y = (screen_h - c.h as i32 - 56).max(0);
                             if c.win_y < floor_y {
                                 if cfg.jump_on_windows {
-                                    cached_ledges = get_window_ledges();
+                                    cached_ledges = tracker.get_window_ledges();
                                 }
                                 c.pet_state = PetState::Fall;
                                 c.fall_vy = 1.0;
@@ -1112,11 +1356,19 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             }
         }
 
-        // Global keyboard/mouse input (evdev if readable, else X11 query_keymap fallback)
+        // Global keyboard/mouse/relative-cursor input
         if use_evdev {
             while let Ok(kind) = ev_rx.try_recv() {
-                for c in &mut cats {
-                    c.trigger_tap(&conn, kind);
+                match kind {
+                    InputKind::MouseMove(dx, dy) => {
+                        tracked_cursor.0 = (tracked_cursor.0 + dx).clamp(0, screen_w - 1);
+                        tracked_cursor.1 = (tracked_cursor.1 + dy).clamp(0, screen_h - 1);
+                    }
+                    other => {
+                        for c in &mut cats {
+                            c.trigger_tap(&conn, other, &cfg);
+                        }
+                    }
                 }
             }
         } else if let Ok(cookie) = conn.query_keymap() {
@@ -1131,22 +1383,32 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 prev_keymap = reply.keys;
                 if newly_pressed {
                     for c in &mut cats {
-                        c.trigger_tap(&conn, InputKind::Mouse);
+                        c.trigger_tap(&conn, InputKind::Mouse, &cfg);
+                    }
+                }
+            }
+        }
+
+        // Also sync cursor via X11 QueryPointer when cursor_play is enabled
+        if cfg.cursor_play && tick % 2 == 0 {
+            if let Ok(cookie) = conn.query_pointer(screen.root) {
+                if let Ok(ptr) = cookie.reply() {
+                    let qpos = (ptr.root_x as i32, ptr.root_y as i32);
+                    if qpos != last_x11_cursor {
+                        tracked_cursor = qpos;
+                        last_x11_cursor = qpos;
                     }
                 }
             }
         }
 
         if cfg.jump_on_windows && tick % 30 == 0 && cats.iter().any(|c| c.idle_roaming) {
-            cached_ledges = get_window_ledges();
+            cached_ledges = tracker.get_window_ledges();
         }
 
         let now = Instant::now();
-        let screen_w = screen.width_in_pixels as i32;
-        let screen_h = screen.height_in_pixels as i32;
 
-        // Snapshot roaming sibling positions for multi-cat chaos interaction
-        let snap: Vec<(usize, i32, i32, bool, bool, Instant)> = cats
+        let snap: Vec<(usize, i32, i32, bool, bool, Instant, u32)> = cats
             .iter()
             .enumerate()
             .map(|(i, c)| {
@@ -1157,12 +1419,14 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     c.idle_roaming && !c.is_sleeping && !c.returning_to_desk && !c.dragging,
                     c.pet_state != PetState::Jump && c.pet_state != PetState::Fall,
                     c.chaos_cooldown_until,
+                    c.fight_ticks,
                 )
             })
             .collect();
 
-        // Update each cat's state machine
-        let mut pending_bounces: Vec<(usize, i32, &'static str, PlayMode, usize)> = Vec::new();
+        let mut pending_fights: Vec<(usize, usize, (i32, i32))> = Vec::new();
+        let mut pending_fight_ends: Vec<(usize, Option<usize>)> = Vec::new();
+
         for i in 0..cats.len() {
             let idle_dur = now.duration_since(cats[i].last_activity);
             let is_happy = cats[i].happy_until.map(|t| now < t).unwrap_or(false);
@@ -1175,15 +1439,18 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             if !cats[i].idle_roaming
                 && !is_happy
                 && !cats[i].dragging
-                && idle_dur >= Duration::from_secs(IDLE_ROAM_TIMEOUT_SEC)
+                && (cfg.always_roam
+                    || cfg.cursor_play
+                    || idle_dur >= Duration::from_secs(IDLE_ROAM_TIMEOUT_SEC))
             {
                 cats[i].desk_pos = Some((cats[i].win_x, cats[i].win_y));
                 cats[i].idle_roaming = true;
                 cats[i].is_sleeping = false;
                 cats[i].current_ledge = None;
-                cats[i].resize_if_needed(&conn);
+                cats[i].resize_if_needed(&conn, cfg.click_through);
                 cats[i].pet_state = PetState::Walk;
                 cats[i].pet_dir = if rng.f64() < 0.5 { -1 } else { 1 };
+                cats[i].roam_vy = 0;
                 cats[i].state_until = now + Duration::from_secs_f64(rng.range_f64(2.5, 5.0));
                 continue;
             }
@@ -1198,7 +1465,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         cats[i].returning_to_desk = false;
                         cats[i].idle_roaming = false;
                         cats[i].pet_state = PetState::Sit;
-                        cats[i].resize_if_needed(&conn);
+                        cats[i].resize_if_needed(&conn, cfg.click_through);
                         cats[i].move_to(&conn, tx, ty);
                     } else {
                         if dx != 0 {
@@ -1213,7 +1480,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     cats[i].returning_to_desk = false;
                     cats[i].idle_roaming = false;
                     cats[i].pet_state = PetState::Sit;
-                    cats[i].resize_if_needed(&conn);
+                    cats[i].resize_if_needed(&conn, cfg.click_through);
                 }
                 continue;
             }
@@ -1223,6 +1490,60 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             }
 
             let floor_y = (screen_h - cats[i].h as i32 - 56).max(0);
+
+            // Tom & Jerry cartoon fight cloud jitter
+            if cats[i].fight_ticks > 0 {
+                cats[i].fight_ticks -= 1;
+                if cats[i].fight_ticks % 6 == 0 {
+                    let words = ["POW!", "BAM!", "BONK!", "WHACK!", "RUSUH!", "MEOW!"];
+                    cats[i].fight_word = words[(rng.next_u64() as usize) % words.len()];
+                }
+                let jx = rng.range_i32(-6, 6);
+                let jy = rng.range_i32(-4, 4);
+                let fx = (cats[i].fight_center.0 + jx).clamp(0, (screen_w - cats[i].w as i32).max(0));
+                let fy = (cats[i].fight_center.1 + jy).clamp(0, floor_y);
+                cats[i].move_to(&conn, fx, fy);
+                if cats[i].fight_ticks == 0 {
+                    let opp = cats[i].fight_opponent.take();
+                    pending_fight_ends.push((i, opp));
+                }
+                continue;
+            }
+
+            // Cursor Play mode: chase pointer in 2D across the screen
+            if cfg.cursor_play && cats[i].pet_state != PetState::Jump && cats[i].pet_state != PetState::Fall {
+                cats[i].is_sleeping = false;
+                cats[i].current_ledge = None;
+                cats[i].play_mode = PlayMode::Cursor;
+                let target_x = (tracked_cursor.0 - (cats[i].w as i32) / 2)
+                    .clamp(0, (screen_w - cats[i].w as i32).max(0));
+                let target_y = (tracked_cursor.1 - (cats[i].h as i32) / 2).clamp(0, floor_y);
+                let dx = target_x - cats[i].win_x;
+                let dy = target_y - cats[i].win_y;
+                let dist2 = dx * dx + dy * dy;
+                if dist2 <= 22 * 22 {
+                    cats[i].pet_state = PetState::Sit;
+                    if now >= cats[i].cursor_catch_until {
+                        cats[i].cursor_catch_until = now + Duration::from_millis(1200);
+                        let words = ["GOTCHA!", "POUNCE!", "BAP!", "TAG!"];
+                        cats[i].play_bubble_text = words[(rng.next_u64() as usize) % words.len()];
+                        cats[i].play_bubble_ticks = 20;
+                    }
+                } else {
+                    cats[i].pet_state = PetState::Walk;
+                    if dx != 0 {
+                        cats[i].pet_dir = if dx > 0 { 1 } else { -1 };
+                    }
+                    let dist = (dist2 as f64).sqrt();
+                    let speed = ((cats[i].scale as f64) * 2.2).max(6.0);
+                    let step_x = ((dx as f64 / dist) * speed).round() as i32;
+                    let step_y = ((dy as f64 / dist) * speed).round() as i32;
+                    let nx = (cats[i].win_x + step_x).clamp(0, (screen_w - cats[i].w as i32).max(0));
+                    let ny = (cats[i].win_y + step_y).clamp(0, floor_y);
+                    cats[i].move_to(&conn, nx, ny);
+                }
+                continue;
+            }
 
             // Verify current ledge still exists (within tolerance)
             if let Some(ledge) = cats[i].current_ledge {
@@ -1271,7 +1592,11 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         sorted.sort_by_key(|l| l.y);
                         for l in sorted {
                             let ledge_top = l.y - cats[i].h as i32 + 8;
-                            if cx >= l.x && cx <= l.x + l.w && cats[i].win_y <= ledge_top && ledge_top <= new_y {
+                            if cx >= l.x
+                                && cx <= l.x + l.w
+                                && cats[i].win_y <= ledge_top
+                                && ledge_top <= new_y
+                            {
                                 let wx = cats[i].win_x;
                                 cats[i].move_to(&conn, wx, ledge_top);
                                 cats[i].current_ledge = Some(l);
@@ -1296,27 +1621,21 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     }
                 }
                 _ if !is_happy => {
-                    // Check multi-cat collision for chaos bounce
+                    // Multi-cat Tom & Jerry fight cloud collision
                     if !cats[i].is_sleeping && now >= cats[i].chaos_cooldown_until {
-                        for &(j, ox, oy, o_roam, o_ground, o_cd) in &snap {
-                            if j <= i || !o_roam || !o_ground || now < o_cd {
+                        for &(j, ox, oy, o_roam, o_ground, o_cd, o_fight) in &snap {
+                            if j <= i || !o_roam || !o_ground || o_fight > 0 || now < o_cd {
                                 continue;
                             }
-                            if (ox - cats[i].win_x).abs() < 95 && (oy - cats[i].win_y).abs() < 65 {
-                                let dir_i = if cats[i].win_x <= ox { -1 } else { 1 };
-                                let bounce = rng.range_i32(80, 140);
-                                let words_a = ["RUSUH!", "POUNCE!", "BAP!", "TAG!", "MEOW!"];
-                                let words_b = ["WAA!", "KABUR!", "BAP!", "NOPE!", "HISS!"];
-                                let wa = words_a[(rng.next_u64() as usize) % words_a.len()];
-                                let wb = words_b[(rng.next_u64() as usize) % words_b.len()];
-                                pending_bounces.push((i, dir_i * bounce, wa, PlayMode::Chase, j));
-                                pending_bounces.push((j, -dir_i * bounce, wb, PlayMode::Flee, i));
+                            if (ox - cats[i].win_x).abs() < 85 && (oy - cats[i].win_y).abs() < 60 {
+                                let mid = ((cats[i].win_x + ox) / 2, (cats[i].win_y + oy) / 2);
+                                pending_fights.push((i, j, mid));
                                 break;
                             }
                         }
                     }
 
-                    if idle_dur >= Duration::from_secs(IDLE_SLEEP_TIMEOUT_SEC) {
+                    if !cfg.always_roam && idle_dur >= Duration::from_secs(IDLE_SLEEP_TIMEOUT_SEC) {
                         if !cats[i].is_sleeping {
                             cats[i].is_sleeping = true;
                             cats[i].play_mode = PlayMode::None;
@@ -1326,14 +1645,18 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     } else if now >= cats[i].state_until {
                         cats[i].play_mode = PlayMode::None;
                         cats[i].play_target_idx = None;
+                        cats[i].roam_vy = 0;
+
                         let roaming_others: Vec<usize> = snap
                             .iter()
-                            .filter(|&&(j, _, _, o_roam, _, _)| j != i && o_roam)
-                            .map(|&(j, _, _, _, _, _)| j)
+                            .filter(|&&(j, _, _, o_roam, _, _, o_fight)| {
+                                j != i && o_roam && o_fight == 0
+                            })
+                            .map(|&(j, _, _, _, _, _, _)| j)
                             .collect();
                         let roll = rng.f64();
 
-                        if !roaming_others.is_empty() && roll < 0.30 {
+                        if !roaming_others.is_empty() && roll < 0.28 {
                             let target_idx =
                                 roaming_others[(rng.next_u64() as usize) % roaming_others.len()];
                             let tx = snap[target_idx].1;
@@ -1343,35 +1666,53 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                             cats[i].pet_dir = if tx >= cats[i].win_x { 1 } else { -1 };
                             cats[i].state_until =
                                 now + Duration::from_secs_f64(rng.range_f64(2.8, 4.8));
-                            let w = if rng.f64() < 0.5 { "KEJAR!" } else { "TAG!" };
-                            cats[i].play_bubble_text = w;
+                            cats[i].play_bubble_text = if rng.f64() < 0.5 { "KEJAR!" } else { "TAG!" };
                             cats[i].play_bubble_ticks = 28;
-                        } else if cfg.jump_on_windows && roll < 0.55 {
-                            cached_ledges = get_window_ledges();
-                            if !cats[i].start_random_jump(&cached_ledges, screen_w, floor_y, &mut rng)
-                            {
+                        } else if roll < 0.54 {
+                            cached_ledges = tracker.get_window_ledges();
+                            if !cats[i].start_roam_jump(
+                                &cached_ledges,
+                                screen_w,
+                                screen_h,
+                                floor_y,
+                                cfg.jump_on_windows,
+                                &mut rng,
+                            ) {
                                 cats[i].pet_state = PetState::Walk;
                                 cats[i].pet_dir = if rng.f64() < 0.5 { -1 } else { 1 };
                                 cats[i].state_until =
                                     now + Duration::from_secs_f64(rng.range_f64(2.0, 4.0));
                             }
-                        } else if roll < 0.72 {
+                        } else if roll < 0.68 {
+                            cats[i].play_mode = PlayMode::Run;
+                            cats[i].pet_state = PetState::Walk;
+                            cats[i].pet_dir = if rng.f64() < 0.5 { -1 } else { 1 };
+                            if cats[i].current_ledge.is_none() {
+                                cats[i].roam_vy = [-2, 0, 2][(rng.next_u64() as usize) % 3];
+                            }
+                            cats[i].state_until =
+                                now + Duration::from_secs_f64(rng.range_f64(2.2, 4.0));
+                            cats[i].play_bubble_text = if rng.f64() < 0.5 { "RUN!" } else { "DASH!" };
+                            cats[i].play_bubble_ticks = 20;
+                        } else if roll < 0.80 {
                             cats[i].play_mode = PlayMode::Zoomies;
                             cats[i].pet_state = PetState::Walk;
                             cats[i].pet_dir = if rng.f64() < 0.5 { -1 } else { 1 };
+                            if cats[i].current_ledge.is_none() {
+                                cats[i].roam_vy = [-3, 0, 3][(rng.next_u64() as usize) % 3];
+                            }
                             cats[i].state_until =
-                                now + Duration::from_secs_f64(rng.range_f64(2.0, 3.8));
-                            let w = if rng.f64() < 0.5 { "ZOOMIES!" } else { "NYOOM!" };
-                            cats[i].play_bubble_text = w;
+                                now + Duration::from_secs_f64(rng.range_f64(1.8, 3.2));
+                            cats[i].play_bubble_text =
+                                if rng.f64() < 0.5 { "ZOOMIES!" } else { "NYOOM!" };
                             cats[i].play_bubble_ticks = 26;
-                        } else if roll < 0.85 {
+                        } else if roll < 0.89 {
                             let hop_dx =
                                 (if rng.f64() < 0.5 { -1 } else { 1 }) * rng.range_i32(60, 120);
                             cats[i].start_mini_hop(hop_dx, screen_w, floor_y);
-                            let w = if rng.f64() < 0.5 { "HOP!" } else { "POUNCE!" };
-                            cats[i].play_bubble_text = w;
+                            cats[i].play_bubble_text = if rng.f64() < 0.5 { "HOP!" } else { "POUNCE!" };
                             cats[i].play_bubble_ticks = 22;
-                        } else if roll < 0.93 {
+                        } else if roll < 0.95 {
                             cats[i].happy_until =
                                 Some(now + Duration::from_millis(HAPPY_DURATION_MS));
                             cats[i].pet_state = PetState::Sit;
@@ -1396,9 +1737,16 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                             (0, (screen_w - cats[i].w as i32).max(0))
                         };
 
+                        let mut dy_step = if cats[i].current_ledge.is_none() {
+                            cats[i].roam_vy
+                        } else {
+                            0
+                        };
+
                         if let Some(t_idx) = cats[i].play_target_idx {
                             if t_idx < snap.len() && snap[t_idx].3 {
                                 let tx = snap[t_idx].1;
+                                let ty = snap[t_idx].2;
                                 match cats[i].play_mode {
                                     PlayMode::Chase => {
                                         if tx > cats[i].win_x + 10 {
@@ -1406,9 +1754,19 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                                         } else if tx < cats[i].win_x - 10 {
                                             cats[i].pet_dir = -1;
                                         }
+                                        if cats[i].current_ledge.is_none() {
+                                            if ty > cats[i].win_y + 10 {
+                                                dy_step = 3;
+                                            } else if ty < cats[i].win_y - 10 {
+                                                dy_step = -3;
+                                            }
+                                        }
                                     }
                                     PlayMode::Flee => {
                                         cats[i].pet_dir = if tx >= cats[i].win_x { -1 } else { 1 };
+                                        if cats[i].current_ledge.is_none() {
+                                            dy_step = if ty >= cats[i].win_y { -3 } else { 3 };
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -1419,8 +1777,10 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         }
 
                         let step = match cats[i].play_mode {
-                            PlayMode::Zoomies | PlayMode::Flee => (cats[i].scale as i32 * 2).max(6),
-                            PlayMode::Chase => (cats[i].scale as i32 + 2).max(5),
+                            PlayMode::Zoomies | PlayMode::Flee | PlayMode::Cursor => {
+                                (cats[i].scale as i32 * 2).max(7)
+                            }
+                            PlayMode::Run | PlayMode::Chase => (cats[i].scale as i32 + 2).max(5),
                             PlayMode::None => (cats[i].scale as i32).max(2),
                         };
                         let mut new_x = cats[i].win_x + cats[i].pet_dir * step;
@@ -1431,26 +1791,81 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                             new_x = max_x;
                             cats[i].pet_dir = -1;
                         }
-                        let wy = cats[i].win_y;
-                        cats[i].move_to(&conn, new_x, wy);
+
+                        let new_y = if cats[i].current_ledge.is_none() && dy_step != 0 {
+                            let min_y = 60.min(floor_y);
+                            let mut ny = cats[i].win_y + dy_step;
+                            if ny <= min_y {
+                                ny = min_y;
+                                cats[i].roam_vy = cats[i].roam_vy.abs();
+                            } else if ny >= floor_y {
+                                ny = floor_y;
+                                cats[i].roam_vy = -cats[i].roam_vy.abs();
+                            }
+                            ny
+                        } else {
+                            cats[i].win_y
+                        };
+                        cats[i].move_to(&conn, new_x, new_y);
                     }
                 }
                 _ => {}
             }
         }
 
-        // Apply any multi-cat chaos bounces
-        for (idx, dx, word, pmode, target_idx) in pending_bounces {
+        // Start Tom & Jerry cartoon fight clouds for collided pairs
+        for (a, b, mid) in pending_fights {
+            if a < cats.len()
+                && b < cats.len()
+                && cats[a].fight_ticks == 0
+                && cats[b].fight_ticks == 0
+            {
+                let floor_y = (screen_h - cats[a].h as i32 - 56).max(0);
+                let cx = mid.0.clamp(0, (screen_w - cats[a].w as i32).max(0));
+                let cy = mid.1.clamp(0, floor_y);
+                let words = ["POW!", "BAM!", "BONK!", "WHACK!", "RUSUH!"];
+                let w = words[(rng.next_u64() as usize) % words.len()];
+
+                cats[a].fight_ticks = 32;
+                cats[a].fight_center = (cx, cy);
+                cats[a].fight_word = w;
+                cats[a].fight_opponent = Some(b);
+                cats[a].current_ledge = None;
+                cats[a].play_bubble_ticks = 0;
+
+                cats[b].fight_ticks = 32;
+                cats[b].fight_center = (cx, cy);
+                cats[b].fight_word = w;
+                cats[b].fight_opponent = Some(a);
+                cats[b].current_ledge = None;
+                cats[b].play_bubble_ticks = 0;
+            }
+        }
+
+        // Burst apart after fight cloud ends
+        for (idx, opp_opt) in pending_fight_ends {
             if idx < cats.len() {
                 let floor_y = (screen_h - cats[idx].h as i32 - 56).max(0);
-                cats[idx].start_mini_hop(dx, screen_w, floor_y);
+                let dir = if let Some(o) = opp_opt {
+                    if o < cats.len() && idx < o {
+                        -1
+                    } else {
+                        1
+                    }
+                } else if rng.f64() < 0.5 {
+                    -1
+                } else {
+                    1
+                };
+                let bounce = rng.range_i32(85, 145);
+                cats[idx].start_mini_hop(dir * bounce, screen_w, floor_y);
+                let word = if dir < 0 { "KABUR!" } else { "POUNCE!" };
                 cats[idx].play_bubble_text = word;
-                cats[idx].play_bubble_ticks = 34;
-                cats[idx].play_mode = pmode;
-                cats[idx].play_target_idx = Some(target_idx);
-                let dur = rng.range_f64(3.0, 5.0);
-                cats[idx].state_until = now + Duration::from_secs_f64(dur);
-                cats[idx].chaos_cooldown_until = now + Duration::from_secs_f64(3.5);
+                cats[idx].play_bubble_ticks = 26;
+                cats[idx].play_mode = if dir < 0 { PlayMode::Flee } else { PlayMode::Chase };
+                cats[idx].play_target_idx = opp_opt;
+                cats[idx].state_until = now + Duration::from_secs_f64(rng.range_f64(2.5, 4.5));
+                cats[idx].chaos_cooldown_until = now + Duration::from_secs_f64(4.0);
             }
         }
 
@@ -1467,7 +1882,9 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             }
             c.bgra.fill(0);
 
-            if !c.idle_roaming {
+            if c.fight_ticks > 0 {
+                draw_fight_cloud(&mut c.bgra, bw, bh, tick, c.fight_word);
+            } else if !c.idle_roaming {
                 let head = if is_happy {
                     KB_HEAD_HAPPY
                 } else if c.is_sleeping {
@@ -1515,7 +1932,6 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     false,
                 );
             } else {
-                // PET_* sprites face right by default; flip horizontally when moving left
                 let flip = c.pet_dir < 0;
                 let sprite = match c.pet_state {
                     PetState::Jump | PetState::Fall => PET_JUMP,
@@ -1528,7 +1944,14 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         }
                     }
                     PetState::Walk => {
-                        let walk_div = if c.returning_to_desk { 2 } else { 3 };
+                        let walk_div = if c.returning_to_desk
+                            || c.play_mode == PlayMode::Zoomies
+                            || c.play_mode == PlayMode::Cursor
+                        {
+                            2
+                        } else {
+                            3
+                        };
                         if (tick / walk_div) % 2 == 0 {
                             PET_WALK_1
                         } else {
@@ -1556,60 +1979,59 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 );
             }
 
-            // Floating heart when petted
-            if let Some(until) = c.happy_until {
-                if now < until {
-                    let rem_ms = until.saturating_duration_since(now).as_millis() as i32;
-                    let elapsed_ratio = (HAPPY_DURATION_MS as i32 - rem_ms).max(0) as f64
-                        / HAPPY_DURATION_MS as f64;
-                    let hy = (OVERLAY_RESERVE_PX as f64 - elapsed_ratio * 20.0).max(2.0) as usize;
-                    let hx = (bw / 2).saturating_add(8);
-                    let os = s.saturating_sub(1).max(1);
-                    blit_grid_bgra(&mut c.bgra, bw, bh, HEART_GRID, &c.cat_id, hx, hy, os, false);
+            if c.fight_ticks == 0 {
+                if let Some(until) = c.happy_until {
+                    if now < until {
+                        let rem_ms = until.saturating_duration_since(now).as_millis() as i32;
+                        let elapsed_ratio = (HAPPY_DURATION_MS as i32 - rem_ms).max(0) as f64
+                            / HAPPY_DURATION_MS as f64;
+                        let hy =
+                            (OVERLAY_RESERVE_PX as f64 - elapsed_ratio * 20.0).max(2.0) as usize;
+                        let hx = (bw / 2).saturating_add(8);
+                        let os = s.saturating_sub(1).max(1);
+                        blit_grid_bgra(&mut c.bgra, bw, bh, HEART_GRID, &c.cat_id, hx, hy, os, false);
+                    }
                 }
-            }
 
-            // Floating zZz when sleeping
-            if c.is_sleeping {
-                let os = s.saturating_sub(1).max(1);
-                let zy = if (tick / 10) % 2 == 0 { 6 } else { 12 };
-                let zx = bw.saturating_sub(12 * os + 8);
-                blit_grid_bgra(&mut c.bgra, bw, bh, ZZZ_GRID, &c.cat_id, zx, zy, os, false);
-            }
+                if c.is_sleeping {
+                    let os = s.saturating_sub(1).max(1);
+                    let zy = if (tick / 10) % 2 == 0 { 6 } else { 12 };
+                    let zx = bw.saturating_sub(12 * os + 8);
+                    blit_grid_bgra(&mut c.bgra, bw, bh, ZZZ_GRID, &c.cat_id, zx, zy, os, false);
+                }
 
-            // Tap counter badge while at desk
-            if cfg.show_counter && !c.idle_roaming {
-                let txt = c.tap_count.to_string();
-                draw_badge(
-                    &mut c.bgra,
-                    bw,
-                    bh,
-                    6,
-                    6,
-                    &txt,
-                    (43, 33, 30, 210),
-                    (242, 140, 56, 255),
-                    (255, 251, 245),
-                    1,
-                );
-            }
+                if cfg.show_counter && !c.idle_roaming {
+                    let txt = c.tap_count.to_string();
+                    draw_badge(
+                        &mut c.bgra,
+                        bw,
+                        bh,
+                        6,
+                        6,
+                        &txt,
+                        (43, 33, 30, 210),
+                        (242, 140, 56, 255),
+                        (255, 251, 245),
+                        1,
+                    );
+                }
 
-            // Comic play bubble ("ZOOMIES!", "KEJAR!", "RUSUH!", etc.)
-            if c.play_bubble_ticks > 0 && !c.play_bubble_text.is_empty() {
-                let tw = badge_width(c.play_bubble_text, 1);
-                let bx = ((bw as i32 - tw) / 2).max(2);
-                draw_badge(
-                    &mut c.bgra,
-                    bw,
-                    bh,
-                    bx,
-                    4,
-                    c.play_bubble_text,
-                    (48, 36, 28, 225),
-                    (255, 200, 87, 255),
-                    (255, 251, 240),
-                    1,
-                );
+                if c.play_bubble_ticks > 0 && !c.play_bubble_text.is_empty() {
+                    let tw = badge_width(c.play_bubble_text, 1);
+                    let bx = ((bw as i32 - tw) / 2).max(2);
+                    draw_badge(
+                        &mut c.bgra,
+                        bw,
+                        bh,
+                        bx,
+                        4,
+                        c.play_bubble_text,
+                        (48, 36, 28, 225),
+                        (255, 200, 87, 255),
+                        (255, 251, 240),
+                        1,
+                    );
+                }
             }
 
             let _ = conn.put_image(
@@ -1637,11 +2059,12 @@ fn print_help() {
         "Pixel Desk Cat v{}\n\
          Usage: pixel-desk-cat [OPTIONS]\n\n\
          Options:\n\
-           --cat <MODEL>     Cat model ({})\n\
-           --cats <M1,M2>    Comma-separated list of cat models (1-10)\n\
-           --scale <2-5>     Pixel scale multiplier (default: 4)\n\
-           --count <1-10>    Number of cats to launch at startup (default: 1)\n\
-           -h, --help        Show this help message",
+           --cat <MODEL>         Cat model ({})\n\
+           --cats <M1,M2>        Comma-separated list of cat models (1-10)\n\
+           --scale <2-5>         Pixel scale multiplier (default: 4)\n\
+           --count <1-10>        Number of cats to launch at startup (default: 1)\n\
+           --export-icon <PATH>  Export 64x64 pixel-cat PNG icon and exit\n\
+           -h, --help            Show this help message",
         env!("CARGO_PKG_VERSION"),
         CAT_MODELS
             .iter()
@@ -1662,6 +2085,17 @@ fn main() {
         match arg.as_str() {
             "-h" | "--help" => {
                 print_help();
+                return;
+            }
+            "--export-icon" => {
+                let Some(out_path) = args.next() else {
+                    eprintln!("--export-icon requires a file path");
+                    std::process::exit(2);
+                };
+                if let Err(err) = export_icon_png(Path::new(&out_path), &cfg.cat_id) {
+                    eprintln!("Failed to export icon: {err}");
+                    std::process::exit(1);
+                }
                 return;
             }
             "--cat" => {
@@ -1709,6 +2143,11 @@ fn main() {
             _ => {}
         }
     }
+
+    let Some(_lock_file) = acquire_single_instance_lock() else {
+        eprintln!("Pixel Desk Cat is already running.");
+        return;
+    };
 
     let mut rng = Rng::new();
     let startup_cats: Vec<String> = if let Some(list) = cli_cats {
