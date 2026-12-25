@@ -48,6 +48,7 @@ All controls are accessible from the **Pixel Desk Cat** system tray icon:
 | **Reset Tap Counter** | Reset the session tap counter back to `0` |
 | **Always on Top** | Keep cat windows above other windows |
 | **Run on Startup** | Enable or disable XDG autostart on login |
+| **About** | Show version, authors, MIT license, reference, and GitHub URL |
 | **Quit All** | Close all cats and exit cleanly |
 
 ## Installation

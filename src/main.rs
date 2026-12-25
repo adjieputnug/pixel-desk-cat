@@ -723,6 +723,15 @@ impl ksni::Tray for CatTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
+                label: "About".into(),
+                icon_name: "help-about".into(),
+                activate: Box::new(|_this: &mut Self, _| {
+                    show_about_dialog();
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "Quit All".into(),
                 icon_name: "application-exit".into(),
                 activate: Box::new(|this: &mut Self, _| {
@@ -735,6 +744,44 @@ impl ksni::Tray for CatTray {
 
         items
     }
+}
+
+fn show_about_dialog() {
+    let msg = format!(
+        "Pixel Desk Cat v{}\n\n\
+         Authors: adjieputnug & Patricia-Hamdoyo\n\
+         License: MIT License\n\
+         Reference: Inspired by Desk Pet: Desktop Pets & Keyboard Cat\n\
+         (https://apps.microsoft.com/detail/9p3c1p749nz1)\n\n\
+         GitHub: https://github.com/adjieputnug/pixel-desk-cat",
+        env!("CARGO_PKG_VERSION")
+    );
+    thread::spawn(move || {
+        if let Ok(status) = std::process::Command::new("kdialog")
+            .args(["--title", "About Pixel Desk Cat", "--msgbox", &msg])
+            .status()
+        {
+            if status.success() {
+                return;
+            }
+        }
+        if let Ok(status) = std::process::Command::new("zenity")
+            .args([
+                "--info",
+                "--title=About Pixel Desk Cat",
+                "--no-markup",
+                &format!("--text={msg}"),
+            ])
+            .status()
+        {
+            if status.success() {
+                return;
+            }
+        }
+        let _ = std::process::Command::new("notify-send")
+            .args(["About Pixel Desk Cat", &msg])
+            .status();
+    });
 }
 
 fn find_argb_visual(screen: &Screen) -> Option<(u8, Visualid)> {
