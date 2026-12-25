@@ -24,10 +24,31 @@ Switch between 7 built-in pixel-art cats anytime from the system tray menu (your
 
 - **Unified Keyboard Cat & Free Roam:** Starts behind a mini pixel desk and keyboard, tapping paws as you type (both paws on `Space`/`Enter`), blinking, and counting session taps. After 30 seconds idle (or anytime with **Always Free Roam** enabled), it enters **Free Roam** — walking in 2D, running (**Run** & **Zoomies**), doing mini-hops, **jumping onto & perching on open windows/dialogs** (`wmctrl` + KDE KWin Wayland), and **running back fast to its desk** when typing or clicking resumes (full nap after 10 minutes).
 - **Multi-Cat Chaos & Tom & Jerry Fight Cloud:** Spawn multiple cats at once via **Add Cat** / **Remove Last Cat**, `--count N`, or `--cats model1,model2`. When roaming cats collide, they swirl into a cartoon **Tom & Jerry dust cloud** (`POW!`, `BAM!`, `BONK!`, `WHACK!`, `RUSUH!`) before bursting apart into chase/flee!
-- **Cursor Play:** Toggle **Cursor Play** in the tray menu to make your cats chase your mouse cursor in 2D across the screen and celebrate when catching it.
+- **Cursor Play:** Toggle **Cursor Play** in the tray menu to make your cats chase your mouse cursor in 2D across the screen and celebrate when catching it (`GOTCHA!`, `POUNCE!`, `BAP!`, `TAG!`).
 - **Click-Through (Pass Clicks):** Enabled by default (`Click-Through (Pass Clicks)`) using X11 input shape so mouse clicks pass cleanly to apps underneath; toggle it off anytime in the tray if you want to drag or click-to-pet directly.
 - **Tray-Only & Single-Instance:** Runs quietly in the system tray (`ksni`) without cluttering the taskbar or pager, and uses a single-instance lock (`$XDG_RUNTIME_DIR/pixel-desk-cat.lock`) to prevent duplicate processes.
 - **Persistent preferences:** Saves your selected cat model, `"cats"` list, scale (`2x`–`5x`), and toggles in `~/.config/pixel-desk-cat/config.json`.
+
+## System Tray Controls
+
+All controls are accessible from the **Pixel Desk Cat** system tray icon:
+
+| Menu Item | Action |
+| --- | --- |
+| **Pet All Cats** | Triggers happy face and floating pixel heart on all active cats |
+| **Cat Model** | Switch between the 7 pixel-art cat models |
+| **Add Cat** | Spawn a `Random Cat` or pick a specific model (up to 10 cats) |
+| **Remove Last Cat** | Remove the most recently added cat *(shown when > 1 cat is active)* |
+| **Scale** | Resize pixel scale (`2x`, `3x`, `4x`, `5x`) |
+| **Always Free Roam** | Keep cats roaming continuously instead of waiting 30s idle |
+| **Cursor Play** | Make cats chase your mouse cursor in 2D across the screen |
+| **Click-Through (Pass Clicks)** | Let mouse clicks pass through cat windows *(on by default)* |
+| **Jump on Windows** | Allow roaming cats to jump onto and walk across open windows/dialogs |
+| **Show Tap Counter** | Toggle the key/click counter badge at the desk |
+| **Reset Tap Counter** | Reset the session tap counter back to `0` |
+| **Always on Top** | Keep cat windows above other windows |
+| **Run on Startup** | Enable or disable XDG autostart on login |
+| **Quit All** | Close all cats and exit cleanly |
 
 ## Installation
 
@@ -44,13 +65,22 @@ chmod +x installer.sh
 - Exports the `64x64` pixel-cat icon directly from Rust, registers the **Pixel Desk Cat** Start Menu shortcut, and refreshes desktop caches.
 - Enables **Start on Login** via `~/.config/autostart/pixel-desk-cat.desktop` (toggle **Run on Startup** on/off anytime from the system tray).
 
-## Usage
+## Usage & CLI Options
 
 ```bash
 ./run.sh
 ```
 
-Optional CLI flags (override saved preferences):
+| Flag | Description |
+| --- | --- |
+| `--cat <MODEL>` | Start with a specific cat model (overrides saved `cat_id`) |
+| `--cats <M1,M2>` | Launch comma-separated cat models at startup (1–10) |
+| `--scale <2-5>` | Pixel scale multiplier (`2`–`5`, default `4`) |
+| `--count <1-10>` | Number of cats to launch at startup (default `1`) |
+| `--export-icon <PATH>` | Export the `64x64` pixel-cat PNG icon and exit |
+| `-h`, `--help` | Show CLI help message |
+
+Examples:
 
 ```bash
 ./run.sh --cat black_calico --scale 4
@@ -58,7 +88,23 @@ Optional CLI flags (override saved preferences):
 ./run.sh --cats orange_white,black_calico,white_gray
 ```
 
-You can also store a `"cats"` list in `~/.config/pixel-desk-cat/config.json` (e.g. `"cats": ["orange_white", "black_calico"]`) to automatically launch your favorite cats together whenever `--cat` and `--count` are not specified.
+## Configuration (`~/.config/pixel-desk-cat/config.json`)
+
+Preferences are stored automatically in `~/.config/pixel-desk-cat/config.json`. You can also add a `"cats"` array to launch multiple favorite models automatically whenever `--cat` and `--count` are not specified:
+
+```json
+{
+  "cat_id": "orange_white",
+  "cats": ["orange_white", "black_calico"],
+  "scale": 4,
+  "show_counter": true,
+  "always_on_top": true,
+  "jump_on_windows": true,
+  "click_through": true,
+  "cursor_play": false,
+  "always_roam": false
+}
+```
 
 ## Enabling Global Keyboard & Cursor Detection (Wayland & X11)
 
