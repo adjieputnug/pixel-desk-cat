@@ -1,6 +1,6 @@
 [package]
 name = "pixel-desk-cat"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2024"
 license = "MIT"
 description = "Ultra-lightweight pixelated Desktop Pet & Keyboard Cat in Rust (x11rb + ksni)"
