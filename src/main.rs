@@ -1572,37 +1572,42 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     cats[i].play_mode = PlayMode::None;
                     cats[i].play_target_idx = None;
                     cats[i].roam_vy = 0;
-                    cats[i].pet_state = PetState::Sit;
+                    cats[i].current_ledge = None;
                     if !cats[i].idle_roaming {
                         cats[i].desk_pos = Some((cats[i].win_x, cats[i].win_y));
                         cats[i].idle_roaming = true;
                         cats[i].resize_if_needed(&conn, cfg.click_through);
                     }
-                    cats[i].play_bubble_text = "WATCHING!";
-                    cats[i].play_bubble_ticks = 28;
                 }
                 cats[i].last_activity = now;
                 cats[i].is_sleeping = false;
-                cats[i].pet_state = PetState::Sit;
-                let watch_floor_y = (screen_h - cats[i].h as i32 - 56).max(0);
-                if let Some(ledge) = cats[i].current_ledge {
-                    let matched = cached_ledges.iter().any(|l| {
-                        (l.x - ledge.x).abs() <= 20
-                            && (l.y - ledge.y).abs() <= 20
-                            && (l.w - ledge.w).abs() <= 20
-                    });
-                    if !cfg.jump_on_windows || (!cached_ledges.is_empty() && !matched) {
-                        cats[i].current_ledge = None;
+                cats[i].current_ledge = None;
+                cats[i].play_bubble_text = "WATCHING!";
+                cats[i].play_bubble_ticks = 2;
+
+                let offset_x = ((i as i32) * (cats[i].w as i32 + 12)) % 900;
+                let watch_x = (screen_w - cats[i].w as i32 - 32 - offset_x)
+                    .clamp(0, (screen_w - cats[i].w as i32).max(0));
+                let watch_y = (screen_h - cats[i].h as i32 - 56).max(0);
+                let dx = watch_x - cats[i].win_x;
+                let dy = watch_y - cats[i].win_y;
+                let step = (cats[i].scale as i32 * 3).max(8);
+                if dx.abs() <= step && dy.abs() <= step {
+                    cats[i].move_to(&conn, watch_x, watch_y);
+                    cats[i].pet_state = PetState::Sit;
+                } else {
+                    if dx != 0 {
+                        cats[i].pet_dir = if dx > 0 { 1 } else { -1 };
                     }
-                }
-                if cats[i].current_ledge.is_none() && cats[i].win_y < watch_floor_y {
-                    let wx = cats[i].win_x;
-                    let ny = (cats[i].win_y + 10).min(watch_floor_y);
-                    cats[i].move_to(&conn, wx, ny);
+                    let nx = cats[i].win_x + dx.clamp(-step, step);
+                    let ny = cats[i].win_y + dy.clamp(-step, step);
+                    cats[i].move_to(&conn, nx, ny);
+                    cats[i].pet_state = PetState::Walk;
                 }
                 continue;
             } else if cats[i].watching {
                 cats[i].watching = false;
+                cats[i].play_bubble_ticks = 0;
                 cats[i].last_activity = now;
                 if !cfg.always_roam && !cfg.cursor_play && cats[i].desk_pos.is_some() {
                     let desk_x = cats[i].desk_pos.map(|p| p.0).unwrap_or(cats[i].win_x);
@@ -2355,13 +2360,20 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     false,
                 );
             } else {
-                let flip = c.pet_dir < 0 && !c.watching;
+                let flip = c.pet_dir < 0 && !(c.watching && c.pet_state == PetState::Sit);
                 let sprite = match c.pet_state {
+                    _ if c.watching && c.pet_state == PetState::Walk => {
+                        if (tick / 2) % 2 == 0 {
+                            PET_WALK_1
+                        } else {
+                            PET_WALK_2
+                        }
+                    }
                     _ if c.watching => {
-                        let phase = tick % 90;
-                        if phase < 10 {
+                        let phase = tick % 16;
+                        if phase < 5 {
                             PET_WATCH_MUNCH
-                        } else if (tick / 12) % 2 == 0 {
+                        } else if (tick / 6) % 2 == 0 {
                             PET_WATCH_1
                         } else {
                             PET_WATCH_2
@@ -2412,8 +2424,8 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 );
             }
 
-            if c.watching && c.idle_roaming && c.fight_ticks == 0 {
-                // Mini popcorn bucket beside the cat while watching the video
+            if c.watching && c.pet_state == PetState::Sit && c.idle_roaming && c.fight_ticks == 0 {
+                // Mini popcorn bucket beside the cat while seated watching the video
                 blit_grid_bgra(
                     &mut c.bgra,
                     bw,
