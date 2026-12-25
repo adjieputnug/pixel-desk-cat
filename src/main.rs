@@ -5,12 +5,14 @@ mod input_evdev;
 mod pixel_font;
 mod png_icon;
 mod sprites_data;
+mod media_watcher;
 mod window_tracker;
 
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -92,6 +94,8 @@ struct CatConfig {
     cursor_play: bool,
     #[serde(default)]
     always_roam: bool,
+    #[serde(default = "default_true")]
+    watch_video: bool,
 }
 
 fn default_cat() -> String {
@@ -115,6 +119,7 @@ impl Default for CatConfig {
             click_through: true,
             cursor_play: false,
             always_roam: false,
+            watch_video: true,
         }
     }
 }
@@ -249,6 +254,7 @@ fn save_config(cfg: &CatConfig) {
     map.insert("show_counter".into(), Value::Bool(cfg.show_counter));
     map.insert("always_on_top".into(), Value::Bool(cfg.always_on_top));
     map.insert("jump_on_windows".into(), Value::Bool(cfg.jump_on_windows));
+    map.insert("watch_video".into(), Value::Bool(cfg.watch_video));
     map.insert("click_through".into(), Value::Bool(cfg.click_through));
     map.insert("cursor_play".into(), Value::Bool(cfg.cursor_play));
     map.insert("always_roam".into(), Value::Bool(cfg.always_roam));
@@ -496,6 +502,7 @@ enum TrayCmd {
     ResetCounter,
     ToggleAlwaysOnTop(bool),
     ToggleJumpOnWindows(bool),
+    ToggleWatchVideo(bool),
     QuitAll,
 }
 
@@ -679,6 +686,16 @@ impl ksni::Tray for CatTray {
                     let _ = this
                         .tx
                         .send(TrayCmd::ToggleJumpOnWindows(this.cfg.jump_on_windows));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "Watch Video Mode".into(),
+                checked: self.cfg.watch_video,
+                activate: Box::new(|this: &mut Self, _| {
+                    this.cfg.watch_video = !this.cfg.watch_video;
+                    let _ = this.tx.send(TrayCmd::ToggleWatchVideo(this.cfg.watch_video));
                 }),
                 ..Default::default()
             }
@@ -939,6 +956,7 @@ struct CatEntity {
     injured_ticks: u32,
     bed_ticks: u32,
     caring_for: Option<usize>,
+    watching: bool,
 
     dragging: bool,
     moved_during_drag: bool,
@@ -1049,6 +1067,7 @@ impl CatEntity {
             injured_ticks: 0,
             bed_ticks: 0,
             caring_for: None,
+            watching: false,
             dragging: false,
             moved_during_drag: false,
             drag_start_root: (0, 0),
@@ -1082,6 +1101,11 @@ impl CatEntity {
 
     fn wake_up(&mut self, conn: &impl Connection, cfg: &CatConfig) {
         self.last_activity = Instant::now();
+        if self.watching {
+            // Stay seated and keep watching the video; typing/clicking must not interrupt
+            self.is_sleeping = false;
+            return;
+        }
         self.is_sleeping = false;
         self.play_mode = if cfg.cursor_play { PlayMode::Cursor } else { PlayMode::None };
         self.play_target_idx = None;
@@ -1261,6 +1285,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
     let _ = conn.flush();
 
     let mut tracker = WindowTracker::new();
+    let watch_flag = media_watcher::start_media_watcher();
     let mut cached_ledges: Vec<Ledge> = Vec::new();
     let mut prev_keymap = [0u8; 32];
     let screen_w = screen.width_in_pixels as i32;
@@ -1392,6 +1417,10 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     }
                     save_config(&cfg);
                 }
+                TrayCmd::ToggleWatchVideo(val) => {
+                    cfg.watch_video = val;
+                    save_config(&cfg);
+                }
                 TrayCmd::QuitAll => return,
             }
         }
@@ -1490,6 +1519,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
         }
 
         let now = Instant::now();
+        let watching_now = cfg.watch_video && watch_flag.load(Ordering::Relaxed);
 
         let snap: Vec<(usize, i32, i32, bool, bool, Instant, u32)> = cats
             .iter()
@@ -1505,7 +1535,8 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         && !c.dragging
                         && c.injured_ticks == 0
                         && c.bed_ticks == 0
-                        && c.caring_for.is_none(),
+                        && c.caring_for.is_none()
+                        && !c.watching,
                     c.pet_state != PetState::Jump && c.pet_state != PetState::Fall,
                     c.chaos_cooldown_until,
                     c.fight_ticks,
@@ -1523,6 +1554,65 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
 
             if cats[i].play_bubble_ticks > 0 {
                 cats[i].play_bubble_ticks -= 1;
+            }
+
+            // Watch Video Mode: sit quietly and watch along while a video is playing
+            let can_watch = watching_now
+                && !cfg.cursor_play
+                && !cats[i].dragging
+                && cats[i].bed_ticks == 0
+                && cats[i].injured_ticks == 0
+                && cats[i].caring_for.is_none()
+                && cats[i].fight_ticks == 0;
+            if can_watch {
+                if !cats[i].watching {
+                    cats[i].watching = true;
+                    cats[i].is_sleeping = false;
+                    cats[i].returning_to_desk = false;
+                    cats[i].play_mode = PlayMode::None;
+                    cats[i].play_target_idx = None;
+                    cats[i].roam_vy = 0;
+                    cats[i].pet_state = PetState::Sit;
+                    if !cats[i].idle_roaming {
+                        cats[i].desk_pos = Some((cats[i].win_x, cats[i].win_y));
+                        cats[i].idle_roaming = true;
+                        cats[i].resize_if_needed(&conn, cfg.click_through);
+                    }
+                    cats[i].play_bubble_text = "WATCHING!";
+                    cats[i].play_bubble_ticks = 28;
+                }
+                cats[i].last_activity = now;
+                cats[i].is_sleeping = false;
+                cats[i].pet_state = PetState::Sit;
+                let watch_floor_y = (screen_h - cats[i].h as i32 - 56).max(0);
+                if let Some(ledge) = cats[i].current_ledge {
+                    let matched = cached_ledges.iter().any(|l| {
+                        (l.x - ledge.x).abs() <= 20
+                            && (l.y - ledge.y).abs() <= 20
+                            && (l.w - ledge.w).abs() <= 20
+                    });
+                    if !cfg.jump_on_windows || (!cached_ledges.is_empty() && !matched) {
+                        cats[i].current_ledge = None;
+                    }
+                }
+                if cats[i].current_ledge.is_none() && cats[i].win_y < watch_floor_y {
+                    let wx = cats[i].win_x;
+                    let ny = (cats[i].win_y + 10).min(watch_floor_y);
+                    cats[i].move_to(&conn, wx, ny);
+                }
+                continue;
+            } else if cats[i].watching {
+                cats[i].watching = false;
+                cats[i].last_activity = now;
+                if !cfg.always_roam && !cfg.cursor_play && cats[i].desk_pos.is_some() {
+                    let desk_x = cats[i].desk_pos.map(|p| p.0).unwrap_or(cats[i].win_x);
+                    cats[i].returning_to_desk = true;
+                    cats[i].current_ledge = None;
+                    cats[i].pet_state = PetState::Walk;
+                    cats[i].pet_dir = if desk_x >= cats[i].win_x { 1 } else { -1 };
+                } else {
+                    cats[i].state_until = now;
+                }
             }
 
             // Transition from Keyboard Cat to Free Roam after 30s idle
@@ -2265,8 +2355,18 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     false,
                 );
             } else {
-                let flip = c.pet_dir < 0;
+                let flip = c.pet_dir < 0 && !c.watching;
                 let sprite = match c.pet_state {
+                    _ if c.watching => {
+                        let phase = tick % 90;
+                        if phase < 10 {
+                            PET_WATCH_MUNCH
+                        } else if (tick / 12) % 2 == 0 {
+                            PET_WATCH_1
+                        } else {
+                            PET_WATCH_2
+                        }
+                    }
                     PetState::Jump | PetState::Fall => PET_JUMP,
                     _ if is_happy => PET_HAPPY,
                     PetState::Sleep => {
@@ -2309,6 +2409,21 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     OVERLAY_RESERVE_PX,
                     s,
                     flip,
+                );
+            }
+
+            if c.watching && c.idle_roaming && c.fight_ticks == 0 {
+                // Mini popcorn bucket beside the cat while watching the video
+                blit_grid_bgra(
+                    &mut c.bgra,
+                    bw,
+                    bh,
+                    POPCORN_GRID,
+                    &c.cat_id,
+                    0,
+                    OVERLAY_RESERVE_PX + 23 * s,
+                    s,
+                    false,
                 );
             }
 
