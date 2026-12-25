@@ -808,6 +808,7 @@ enum PetState {
     Fall,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlayMode {
     None,
@@ -865,6 +866,13 @@ struct CatEntity {
     fight_center: (i32, i32),
     fight_word: &'static str,
     fight_opponent: Option<usize>,
+    fight_loser: bool,
+
+    // Injury & bed-rest care state
+    fight_count: u32,
+    injured_ticks: u32,
+    bed_ticks: u32,
+    caring_for: Option<usize>,
 
     dragging: bool,
     moved_during_drag: bool,
@@ -970,6 +978,11 @@ impl CatEntity {
             fight_center: (win_x, win_y),
             fight_word: "POW!",
             fight_opponent: None,
+            fight_loser: false,
+            fight_count: 0,
+            injured_ticks: 0,
+            bed_ticks: 0,
+            caring_for: None,
             dragging: false,
             moved_during_drag: false,
             drag_start_root: (0, 0),
@@ -1009,6 +1022,10 @@ impl CatEntity {
         self.play_bubble_ticks = 0;
         self.fight_ticks = 0;
         self.fight_opponent = None;
+        self.fight_loser = false;
+        self.injured_ticks = 0;
+        self.bed_ticks = 0;
+        self.caring_for = None;
 
         if cfg.always_roam || cfg.cursor_play {
             return;
@@ -1416,7 +1433,13 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     i,
                     c.win_x,
                     c.win_y,
-                    c.idle_roaming && !c.is_sleeping && !c.returning_to_desk && !c.dragging,
+                    c.idle_roaming
+                        && !c.is_sleeping
+                        && !c.returning_to_desk
+                        && !c.dragging
+                        && c.injured_ticks == 0
+                        && c.bed_ticks == 0
+                        && c.caring_for.is_none(),
                     c.pet_state != PetState::Jump && c.pet_state != PetState::Fall,
                     c.chaos_cooldown_until,
                     c.fight_ticks,
@@ -1425,7 +1448,8 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             .collect();
 
         let mut pending_fights: Vec<(usize, usize, (i32, i32))> = Vec::new();
-        let mut pending_fight_ends: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut pending_fight_ends: Vec<(usize, Option<usize>, bool)> = Vec::new();
+        let mut pending_pass_cooldowns: Vec<(usize, usize)> = Vec::new();
 
         for i in 0..cats.len() {
             let idle_dur = now.duration_since(cats[i].last_activity);
@@ -1505,9 +1529,98 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 cats[i].move_to(&conn, fx, fy);
                 if cats[i].fight_ticks == 0 {
                     let opp = cats[i].fight_opponent.take();
-                    pending_fight_ends.push((i, opp));
+                    let was_loser = cats[i].fight_loser;
+                    cats[i].fight_loser = false;
+                    pending_fight_ends.push((i, opp, was_loser));
                 }
                 continue;
+            }
+
+            // Bed-rest care state (triggered when a cat fights too often)
+            if cats[i].bed_ticks > 0 {
+                cats[i].bed_ticks -= 1;
+                cats[i].pet_state = PetState::Sit;
+                if cats[i].win_y < floor_y && cats[i].current_ledge.is_none() {
+                    let nx = cats[i].win_x;
+                    let ny = (cats[i].win_y + 8).min(floor_y);
+                    cats[i].move_to(&conn, nx, ny);
+                }
+                if cats[i].bed_ticks == 0 {
+                    cats[i].happy_until = Some(now + Duration::from_millis(1200));
+                    cats[i].play_bubble_text = if rng.f64() < 0.5 { "SEHAT!" } else { "HEALED!" };
+                    cats[i].play_bubble_ticks = 28;
+                    cats[i].state_until = now + Duration::from_secs(2);
+                }
+                continue;
+            }
+
+            // Injured state after a fight (wincing with bandage & dizzy stars)
+            if cats[i].injured_ticks > 0 {
+                cats[i].injured_ticks -= 1;
+                if cats[i].pet_state == PetState::Jump {
+                    cats[i].jump_step += 1;
+                    let t = (cats[i].jump_step as f64 / cats[i].jump_total_steps as f64).min(1.0);
+                    let dx = (cats[i].jump_target.0 - cats[i].jump_start.0) as f64;
+                    let dy = (cats[i].jump_target.1 - cats[i].jump_start.1) as f64;
+                    let nx = cats[i].jump_start.0 + (dx * t) as i32;
+                    let ny = cats[i].jump_start.1 + (dy * t - 28.0 * 4.0 * t * (1.0 - t)) as i32;
+                    cats[i].move_to(&conn, nx, ny);
+                    if t >= 1.0 {
+                        let tgt = cats[i].jump_target;
+                        cats[i].move_to(&conn, tgt.0, tgt.1);
+                        cats[i].pet_state = PetState::Sit;
+                    }
+                } else {
+                    cats[i].pet_state = PetState::Sit;
+                }
+                if cats[i].injured_ticks == 0 {
+                    cats[i].state_until = now + Duration::from_secs(2);
+                }
+                continue;
+            }
+
+            // Caretaker state: walk beside the bed & comfort the injured cat
+            if let Some(patient_idx) = cats[i].caring_for {
+                if patient_idx >= cats.len() || cats[patient_idx].bed_ticks == 0 {
+                    cats[i].caring_for = None;
+                    cats[i].happy_until = Some(now + Duration::from_millis(1000));
+                    cats[i].play_bubble_text = "YAY!";
+                    cats[i].play_bubble_ticks = 22;
+                    cats[i].state_until = now + Duration::from_secs(2);
+                } else {
+                    let px = cats[patient_idx].win_x;
+                    let py = cats[patient_idx].win_y;
+                    let pw = cats[patient_idx].w as i32;
+                    let side_x = if px + pw + 16 + cats[i].w as i32 <= screen_w {
+                        px + pw - 8
+                    } else {
+                        (px - cats[i].w as i32 + 8).max(0)
+                    };
+                    let dx = side_x - cats[i].win_x;
+                    let dy = py - cats[i].win_y;
+                    let step = (cats[i].scale as i32 + 2).max(5);
+                    if dx.abs() <= step && dy.abs() <= step {
+                        cats[i].move_to(&conn, side_x, py);
+                        cats[i].pet_state = PetState::Sit;
+                        cats[i].pet_dir = if px >= cats[i].win_x { 1 } else { -1 };
+                        if tick % 35 == 0 {
+                            let words = ["GET WELL!", "SORRY!", "CARE!", "OBAT!"];
+                            cats[i].play_bubble_text =
+                                words[(rng.next_u64() as usize) % words.len()];
+                            cats[i].play_bubble_ticks = 26;
+                            cats[i].happy_until = Some(now + Duration::from_millis(900));
+                        }
+                    } else {
+                        cats[i].pet_state = PetState::Walk;
+                        if dx != 0 {
+                            cats[i].pet_dir = if dx > 0 { 1 } else { -1 };
+                        }
+                        let nx = cats[i].win_x + dx.clamp(-step, step);
+                        let ny = cats[i].win_y + dy.clamp(-step, step);
+                        cats[i].move_to(&conn, nx, ny);
+                    }
+                    continue;
+                }
             }
 
             // Cursor Play mode: chase pointer in 2D across the screen
@@ -1621,15 +1734,24 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     }
                 }
                 _ if !is_happy => {
-                    // Multi-cat Tom & Jerry fight cloud collision
-                    if !cats[i].is_sleeping && now >= cats[i].chaos_cooldown_until {
+                    // Multi-cat Tom & Jerry fight cloud collision (occasional, not every pass)
+                    if !cats[i].is_sleeping
+                        && cats[i].injured_ticks == 0
+                        && cats[i].bed_ticks == 0
+                        && cats[i].caring_for.is_none()
+                        && now >= cats[i].chaos_cooldown_until
+                    {
                         for &(j, ox, oy, o_roam, o_ground, o_cd, o_fight) in &snap {
                             if j <= i || !o_roam || !o_ground || o_fight > 0 || now < o_cd {
                                 continue;
                             }
                             if (ox - cats[i].win_x).abs() < 85 && (oy - cats[i].win_y).abs() < 60 {
-                                let mid = ((cats[i].win_x + ox) / 2, (cats[i].win_y + oy) / 2);
-                                pending_fights.push((i, j, mid));
+                                if rng.f64() < 0.22 {
+                                    let mid = ((cats[i].win_x + ox) / 2, (cats[i].win_y + oy) / 2);
+                                    pending_fights.push((i, j, mid));
+                                } else {
+                                    pending_pass_cooldowns.push((i, j));
+                                }
                                 break;
                             }
                         }
@@ -1813,6 +1935,17 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             }
         }
 
+        // Peaceful pass cooldown when collision did not trigger a fight
+        for (a, b) in pending_pass_cooldowns {
+            let cd = now + Duration::from_secs(6);
+            if a < cats.len() {
+                cats[a].chaos_cooldown_until = cd;
+            }
+            if b < cats.len() {
+                cats[b].chaos_cooldown_until = cd;
+            }
+        }
+
         // Start Tom & Jerry cartoon fight clouds for collided pairs
         for (a, b, mid) in pending_fights {
             if a < cats.len()
@@ -1825,11 +1958,13 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 let cy = mid.1.clamp(0, floor_y);
                 let words = ["POW!", "BAM!", "BONK!", "WHACK!", "RUSUH!"];
                 let w = words[(rng.next_u64() as usize) % words.len()];
+                let a_loses = rng.f64() < 0.5;
 
                 cats[a].fight_ticks = 32;
                 cats[a].fight_center = (cx, cy);
                 cats[a].fight_word = w;
                 cats[a].fight_opponent = Some(b);
+                cats[a].fight_loser = a_loses;
                 cats[a].current_ledge = None;
                 cats[a].play_bubble_ticks = 0;
 
@@ -1837,35 +1972,75 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 cats[b].fight_center = (cx, cy);
                 cats[b].fight_word = w;
                 cats[b].fight_opponent = Some(a);
+                cats[b].fight_loser = !a_loses;
                 cats[b].current_ledge = None;
                 cats[b].play_bubble_ticks = 0;
             }
         }
 
-        // Burst apart after fight cloud ends
-        for (idx, opp_opt) in pending_fight_ends {
-            if idx < cats.len() {
-                let floor_y = (screen_h - cats[idx].h as i32 - 56).max(0);
-                let dir = if let Some(o) = opp_opt {
-                    if o < cats.len() && idx < o {
-                        -1
-                    } else {
-                        1
+        // Handle fight aftermath: loser gets injured (or bed-rest care if fought too often)
+        for (idx, opp_opt, was_loser) in pending_fight_ends {
+            if idx >= cats.len() {
+                continue;
+            }
+            let floor_y = (screen_h - cats[idx].h as i32 - 56).max(0);
+            let cd = now + Duration::from_secs_f64(rng.range_f64(35.0, 55.0));
+            cats[idx].chaos_cooldown_until = cd;
+
+            if was_loser {
+                cats[idx].fight_count += 1;
+                if cats[idx].fight_count >= 3 {
+                    // Too many fights -> rest in bed while the other cat takes care of them
+                    cats[idx].fight_count = 0;
+                    cats[idx].bed_ticks = 180;
+                    cats[idx].injured_ticks = 0;
+                    cats[idx].play_mode = PlayMode::None;
+                    cats[idx].play_target_idx = None;
+                    cats[idx].pet_state = PetState::Sit;
+                    cats[idx].pet_dir = 1;
+                    cats[idx].play_bubble_text = if rng.f64() < 0.5 { "REST..." } else { "SICK..." };
+                    cats[idx].play_bubble_ticks = 42;
+                    let wx = cats[idx].win_x;
+                    cats[idx].move_to(&conn, wx, floor_y);
+
+                    if let Some(caretaker) = opp_opt {
+                        if caretaker < cats.len() && caretaker != idx {
+                            cats[caretaker].caring_for = Some(idx);
+                            cats[caretaker].play_mode = PlayMode::None;
+                            cats[caretaker].play_bubble_text = "CARE!";
+                            cats[caretaker].play_bubble_ticks = 30;
+                            cats[caretaker].chaos_cooldown_until = cd;
+                        }
                     }
-                } else if rng.f64() < 0.5 {
-                    -1
+                } else {
+                    // Injured after fight: hop back slightly & wince with bandage + dizzy stars
+                    let dir = if let Some(o) = opp_opt {
+                        if o < cats.len() && idx < o { -1 } else { 1 }
+                    } else {
+                        -1
+                    };
+                    cats[idx].start_mini_hop(dir * 55, screen_w, floor_y);
+                    cats[idx].injured_ticks = 95;
+                    cats[idx].play_mode = PlayMode::None;
+                    cats[idx].play_target_idx = None;
+                    let hurt_words = ["OUCH!", "ADUH!", "OWW!"];
+                    cats[idx].play_bubble_text =
+                        hurt_words[(rng.next_u64() as usize) % hurt_words.len()];
+                    cats[idx].play_bubble_ticks = 40;
+                }
+            } else if cats[idx].caring_for.is_none() {
+                let dir = if let Some(o) = opp_opt {
+                    if o < cats.len() && idx < o { -1 } else { 1 }
                 } else {
                     1
                 };
                 let bounce = rng.range_i32(85, 145);
                 cats[idx].start_mini_hop(dir * bounce, screen_w, floor_y);
-                let word = if dir < 0 { "KABUR!" } else { "POUNCE!" };
-                cats[idx].play_bubble_text = word;
+                cats[idx].play_bubble_text = if rng.f64() < 0.5 { "HEH!" } else { "POUNCE!" };
                 cats[idx].play_bubble_ticks = 26;
-                cats[idx].play_mode = if dir < 0 { PlayMode::Flee } else { PlayMode::Chase };
-                cats[idx].play_target_idx = opp_opt;
+                cats[idx].play_mode = PlayMode::Zoomies;
+                cats[idx].play_target_idx = None;
                 cats[idx].state_until = now + Duration::from_secs_f64(rng.range_f64(2.5, 4.5));
-                cats[idx].chaos_cooldown_until = now + Duration::from_secs_f64(4.0);
             }
         }
 
@@ -1884,6 +2059,98 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
 
             if c.fight_ticks > 0 {
                 draw_fight_cloud(&mut c.bgra, bw, bh, tick, c.fight_word);
+            } else if c.bed_ticks > 0 {
+                let bed_sprite = if (tick / 12) % 2 == 0 {
+                    PET_BED_1
+                } else {
+                    PET_BED_2
+                };
+                blit_grid_bgra(
+                    &mut c.bgra,
+                    bw,
+                    bh,
+                    bed_sprite,
+                    &c.cat_id,
+                    0,
+                    OVERLAY_RESERVE_PX,
+                    s,
+                    false,
+                );
+                let bs = (s / 2).max(1);
+                blit_grid_bgra(
+                    &mut c.bgra,
+                    bw,
+                    bh,
+                    BANDAGE_GRID,
+                    &c.cat_id,
+                    11 * s,
+                    OVERLAY_RESERVE_PX + 17 * s,
+                    bs,
+                    false,
+                );
+                let cross_y = if (tick / 8) % 2 == 0 { 6 } else { 11 };
+                let cross_s = s.saturating_sub(1).max(1);
+                blit_grid_bgra(
+                    &mut c.bgra,
+                    bw,
+                    bh,
+                    MED_CROSS_GRID,
+                    &c.cat_id,
+                    20 * s,
+                    cross_y,
+                    cross_s,
+                    false,
+                );
+            } else if c.injured_ticks > 0 {
+                let flip = c.pet_dir < 0;
+                let sprite = if c.pet_state == PetState::Jump {
+                    PET_JUMP
+                } else {
+                    PET_SIT_2
+                };
+                blit_grid_bgra(
+                    &mut c.bgra,
+                    bw,
+                    bh,
+                    sprite,
+                    &c.cat_id,
+                    0,
+                    OVERLAY_RESERVE_PX,
+                    s,
+                    flip,
+                );
+                let bs = (s / 2).max(1);
+                let bx = if flip { 15 * s } else { 12 * s };
+                blit_grid_bgra(
+                    &mut c.bgra,
+                    bw,
+                    bh,
+                    BANDAGE_GRID,
+                    &c.cat_id,
+                    bx,
+                    OVERLAY_RESERVE_PX + 11 * s,
+                    bs,
+                    false,
+                );
+                // Orbiting dizzy stars above injured cat's head
+                let star_s = (s / 2).max(1);
+                let phase = (tick / 4) % 4;
+                let star1_x = match phase {
+                    0 => 8 * s,
+                    1 => 14 * s,
+                    2 => 20 * s,
+                    _ => 14 * s,
+                };
+                let star2_x = match phase {
+                    0 => 20 * s,
+                    1 => 14 * s,
+                    2 => 8 * s,
+                    _ => 14 * s,
+                };
+                let star1_y = OVERLAY_RESERVE_PX.saturating_sub(10) + if phase % 2 == 0 { 0 } else { 4 };
+                let star2_y = OVERLAY_RESERVE_PX.saturating_sub(6) + if phase % 2 == 0 { 4 } else { 0 };
+                blit_grid_bgra(&mut c.bgra, bw, bh, DIZZY_STAR_GRID, &c.cat_id, star1_x, star1_y, star_s, false);
+                blit_grid_bgra(&mut c.bgra, bw, bh, DIZZY_STAR_GRID, &c.cat_id, star2_x, star2_y, star_s, false);
             } else if !c.idle_roaming {
                 let head = if is_happy {
                     KB_HEAD_HAPPY
