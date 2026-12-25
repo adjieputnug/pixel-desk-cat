@@ -750,7 +750,7 @@ fn show_about_dialog(cat_id: &str) {
     let cat_id_owned = cat_id.to_string();
     let msg = format!(
         "Pixel Desk Cat v{}\n\n\
-         Authors: adjieputnug & Patricia-Hamdoyo\n\
+         Authors: Adjie Putra Nugraha & Patricia Hamdoyo\n\
          License: MIT License\n\
          Reference: Inspired by Desk Pet: Desktop Pets & Keyboard Cat\n\
          (https://apps.microsoft.com/detail/9p3c1p749nz1)\n\n\
