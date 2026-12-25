@@ -725,8 +725,8 @@ impl ksni::Tray for CatTray {
             StandardItem {
                 label: "About".into(),
                 icon_name: "help-about".into(),
-                activate: Box::new(|_this: &mut Self, _| {
-                    show_about_dialog();
+                activate: Box::new(|this: &mut Self, _| {
+                    show_about_dialog(&this.cfg.cat_id);
                 }),
                 ..Default::default()
             }
@@ -746,7 +746,8 @@ impl ksni::Tray for CatTray {
     }
 }
 
-fn show_about_dialog() {
+fn show_about_dialog(cat_id: &str) {
+    let cat_id_owned = cat_id.to_string();
     let msg = format!(
         "Pixel Desk Cat v{}\n\n\
          Authors: adjieputnug & Patricia-Hamdoyo\n\
@@ -757,8 +758,25 @@ fn show_about_dialog() {
         env!("CARGO_PKG_VERSION")
     );
     thread::spawn(move || {
+        let runtime_dir = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+        let icon_path = PathBuf::from(runtime_dir).join("pixel-desk-cat-about.png");
+        let icon_str = if export_icon_png(&icon_path, &cat_id_owned).is_ok() {
+            icon_path.to_string_lossy().into_owned()
+        } else {
+            "pixel-desk-cat".to_string()
+        };
+
         if let Ok(status) = std::process::Command::new("kdialog")
-            .args(["--title", "About Pixel Desk Cat", "--msgbox", &msg])
+            .args([
+                "--icon",
+                &icon_str,
+                "--desktopfile",
+                "pixel-desk-cat",
+                "--title",
+                "About Pixel Desk Cat",
+                "--msgbox",
+                &msg,
+            ])
             .status()
         {
             if status.success() {
@@ -769,6 +787,7 @@ fn show_about_dialog() {
             .args([
                 "--info",
                 "--title=About Pixel Desk Cat",
+                &format!("--window-icon={icon_str}"),
                 "--no-markup",
                 &format!("--text={msg}"),
             ])
@@ -779,7 +798,7 @@ fn show_about_dialog() {
             }
         }
         let _ = std::process::Command::new("notify-send")
-            .args(["About Pixel Desk Cat", &msg])
+            .args(["-i", &icon_str, "About Pixel Desk Cat", &msg])
             .status();
     });
 }
