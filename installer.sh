@@ -2,7 +2,6 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV_DIR="${SCRIPT_DIR}/.venv"
 DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}"
 DESKTOP_DIR="${DATA_DIR}/applications"
 DESKTOP_FILE="${DESKTOP_DIR}/pixel-desk-cat.desktop"
@@ -10,31 +9,19 @@ ICON_DIR="${DATA_DIR}/icons/hicolor/64x64/apps"
 ICON_FILE="${ICON_DIR}/pixel-desk-cat.png"
 AUTOSTART_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/autostart"
 AUTOSTART_FILE="${AUTOSTART_DIR}/pixel-desk-cat.desktop"
+BIN="${SCRIPT_DIR}/target/release/pixel-desk-cat"
 
-echo "==> Installing Pixel Desk Cat..."
+echo "==> Installing Pixel Desk Cat (Pure Rust)..."
 
 # ---------------------------------------------------------------------------
-# 1. Detect missing dependencies
+# 1. Detect missing dependencies (Rust toolchain + wmctrl)
 # ---------------------------------------------------------------------------
-need_python=0
-need_pyqt5=0
-need_evdev=0
+need_cargo=0
 need_wmctrl=0
 
-if ! command -v python3 >/dev/null 2>&1; then
-    need_python=1
-    need_pyqt5=1
-    need_evdev=1
-else
-    python3 -c "import PyQt5" >/dev/null 2>&1 || need_pyqt5=1
-    python3 -c "import evdev" >/dev/null 2>&1 || need_evdev=1
-fi
-
+command -v cargo >/dev/null 2>&1 || need_cargo=1
 command -v wmctrl >/dev/null 2>&1 || need_wmctrl=1
 
-# ---------------------------------------------------------------------------
-# 2. Install system packages automatically if anything is missing
-# ---------------------------------------------------------------------------
 install_system_packages() {
     local sudo_cmd=""
     if [[ "${EUID}" -ne 0 ]]; then
@@ -49,76 +36,50 @@ install_system_packages() {
     if command -v apt-get >/dev/null 2>&1; then
         echo "==> Detected apt-get. Installing dependencies..."
         ${sudo_cmd} apt-get update -y && \
-            ${sudo_cmd} apt-get install -y python3 python3-venv python3-pyqt5 python3-evdev wmctrl || true
+            ${sudo_cmd} apt-get install -y cargo rustc wmctrl || true
     elif command -v dnf >/dev/null 2>&1; then
         echo "==> Detected dnf. Installing dependencies..."
-        ${sudo_cmd} dnf install -y python3 python3-qt5 python3-evdev wmctrl || true
+        ${sudo_cmd} dnf install -y cargo rust wmctrl || true
     elif command -v pacman >/dev/null 2>&1; then
         echo "==> Detected pacman. Installing dependencies..."
-        ${sudo_cmd} pacman -S --needed --noconfirm python python-pyqt5 python-evdev wmctrl || true
+        ${sudo_cmd} pacman -S --needed --noconfirm rust wmctrl || true
     elif command -v zypper >/dev/null 2>&1; then
         echo "==> Detected zypper. Installing dependencies..."
-        ${sudo_cmd} zypper --non-interactive install python3 python3-qt5 python3-evdev wmctrl || true
+        ${sudo_cmd} zypper --non-interactive install cargo rust wmctrl || true
     elif command -v xbps-install >/dev/null 2>&1; then
         echo "==> Detected xbps-install. Installing dependencies..."
-        ${sudo_cmd} xbps-install -Sy python3 python3-PyQt5 python3-evdev wmctrl || true
+        ${sudo_cmd} xbps-install -Sy cargo rust wmctrl || true
     elif command -v apk >/dev/null 2>&1; then
         echo "==> Detected apk. Installing dependencies..."
-        ${sudo_cmd} apk add python3 py3-pip py3-qt5 py3-evdev wmctrl || true
+        ${sudo_cmd} apk add cargo rust wmctrl || true
     else
-        echo "Note: No supported package manager detected; falling back to pip venv."
+        echo "Note: No supported package manager detected."
     fi
 }
 
-if [[ "${need_python}" -eq 1 || "${need_pyqt5}" -eq 1 || "${need_evdev}" -eq 1 || "${need_wmctrl}" -eq 1 ]]; then
+if [[ "${need_cargo}" -eq 1 || "${need_wmctrl}" -eq 1 ]]; then
     install_system_packages
 else
     echo "==> All system dependencies are already installed."
 fi
 
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "Error: python3 could not be found. Please install Python 3 and re-run ./installer.sh." >&2
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "Error: Rust 'cargo' is required. Install via https://rustup.rs and re-run ./installer.sh." >&2
     exit 1
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Create .venv (reusing system packages) & install any missing pip deps
+# 2. Build optimized release binary
 # ---------------------------------------------------------------------------
-if [[ ! -d "${VENV_DIR}" ]]; then
-    python3 -m venv --system-site-packages "${VENV_DIR}"
-fi
-
-PYTHON_BIN="${VENV_DIR}/bin/python3"
-
-if ! "${PYTHON_BIN}" -c "import PyQt5" >/dev/null 2>&1; then
-    echo "==> Installing PyQt5 via pip..."
-    "${VENV_DIR}/bin/pip" install --upgrade pip
-    "${VENV_DIR}/bin/pip" install "PyQt5>=5.15"
-fi
-
-if ! "${PYTHON_BIN}" -c "import evdev" >/dev/null 2>&1; then
-    echo "==> Installing evdev via pip..."
-    "${VENV_DIR}/bin/pip" install "evdev>=1.6" || true
-fi
-
+echo "==> Building release binary..."
+(cd "${SCRIPT_DIR}" && cargo build --release)
 chmod +x "${SCRIPT_DIR}/run.sh"
 
 # ---------------------------------------------------------------------------
-# 4. Generate Start Menu icon & desktop launcher
+# 3. Export Start Menu icon & register desktop/autostart entries
 # ---------------------------------------------------------------------------
 mkdir -p "${ICON_DIR}"
-(
-    cd "${SCRIPT_DIR}"
-    QT_QPA_PLATFORM=offscreen "${PYTHON_BIN}" -c "
-import sys
-from PyQt5.QtWidgets import QApplication
-import sprites
-app = QApplication(sys.argv)
-pm = sprites.create_tray_icon('orange_white').pixmap(64, 64)
-if not pm.save('${ICON_FILE}', 'PNG'):
-    raise SystemExit('Failed to save icon')
-"
-)
+"${BIN}" --export-icon "${ICON_FILE}"
 echo "==> Installed icon: ${ICON_FILE}"
 
 mkdir -p "${DESKTOP_DIR}"
@@ -126,7 +87,7 @@ cat > "${DESKTOP_FILE}" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Pixel Desk Cat
-Comment=Lightweight pixelated Desktop Pet and Keyboard Cat
+Comment=Ultra-lightweight pixelated Desktop Pet and Keyboard Cat
 Exec="${SCRIPT_DIR}/run.sh"
 Icon=${ICON_FILE}
 Terminal=false
@@ -136,13 +97,12 @@ EOF
 chmod 644 "${DESKTOP_FILE}"
 echo "==> Installed desktop launcher: ${DESKTOP_FILE}"
 
-# Enable automatic launch on desktop login (XDG Autostart)
 mkdir -p "${AUTOSTART_DIR}"
 cat > "${AUTOSTART_FILE}" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Pixel Desk Cat
-Comment=Lightweight pixelated Desktop Pet and Keyboard Cat
+Comment=Ultra-lightweight pixelated Desktop Pet and Keyboard Cat
 Exec="${SCRIPT_DIR}/run.sh"
 Icon=${ICON_FILE}
 Terminal=false
@@ -166,12 +126,9 @@ elif command -v kbuildsycoca5 >/dev/null 2>&1; then
     kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
 fi
 
-# ---------------------------------------------------------------------------
-# 5. Friendly note about global keyboard detection permission
-# ---------------------------------------------------------------------------
 if ! id -nG "${USER}" 2>/dev/null | tr ' ' '\n' | grep -qx "input"; then
     echo ""
-    echo "Tip: To enable global keyboard detection while typing in other apps, run:"
+    echo "Tip: To enable global keyboard & cursor detection on Wayland while using other apps, run:"
     echo "  sudo usermod -aG input \$USER"
     echo "Then log out and log back in."
 fi
