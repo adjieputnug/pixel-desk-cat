@@ -2474,20 +2474,20 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             }
 
             if c.singing && c.pet_state == PetState::Sit && c.idle_roaming && c.fight_ticks == 0 {
-                // Floating pixel music notes rising on both sides while singing
-                let ns = s.saturating_sub(1).max(1);
-                let p1 = (tick % 18) as usize;
-                let p2 = ((tick + 9) % 18) as usize;
-                let y1 = OVERLAY_RESERVE_PX.saturating_sub(4).saturating_sub(p1 / 2);
-                let y2 = OVERLAY_RESERVE_PX.saturating_sub(2).saturating_sub(p2 / 2);
-                blit_grid_bgra(&mut c.bgra, bw, bh, MUSIC_NOTE_1, &c.cat_id, 2 * s, y1, ns, false);
+                // Larger floating pixel music notes rising on both sides while singing
+                let ns = s + 1;
+                let p1 = (tick % 20) as usize;
+                let p2 = ((tick + 10) % 20) as usize;
+                let y1 = (OVERLAY_RESERVE_PX + 2 * s).saturating_sub(p1);
+                let y2 = (OVERLAY_RESERVE_PX + 2 * s).saturating_sub(p2);
+                blit_grid_bgra(&mut c.bgra, bw, bh, MUSIC_NOTE_1, &c.cat_id, s, y1, ns, false);
                 blit_grid_bgra(
                     &mut c.bgra,
                     bw,
                     bh,
                     MUSIC_NOTE_2,
                     &c.cat_id,
-                    bw.saturating_sub(8 * ns + 2 * s),
+                    bw.saturating_sub(8 * ns + s),
                     y2,
                     ns,
                     false,
