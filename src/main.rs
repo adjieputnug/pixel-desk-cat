@@ -2404,8 +2404,10 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         }
                     }
                     _ if c.watching => {
-                        let phase = tick % 16;
-                        if phase < 5 {
+                        let phase = tick % 20;
+                        if phase < 4 {
+                            PET_WATCH_GRAB
+                        } else if phase < 9 {
                             PET_WATCH_MUNCH
                         } else if (tick / 6) % 2 == 0 {
                             PET_WATCH_1
@@ -2445,6 +2447,20 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         }
                     }
                 };
+                if c.watching && c.pet_state == PetState::Sit && c.idle_roaming && c.fight_ticks == 0 {
+                    // Large cinema popcorn bucket beside the cat (drawn underneath reaching paw)
+                    blit_grid_bgra(
+                        &mut c.bgra,
+                        bw,
+                        bh,
+                        POPCORN_GRID,
+                        &c.cat_id,
+                        0,
+                        OVERLAY_RESERVE_PX + 21 * s,
+                        s,
+                        false,
+                    );
+                }
                 blit_grid_bgra(
                     &mut c.bgra,
                     bw,
@@ -2455,21 +2471,6 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     OVERLAY_RESERVE_PX,
                     s,
                     flip,
-                );
-            }
-
-            if c.watching && c.pet_state == PetState::Sit && c.idle_roaming && c.fight_ticks == 0 {
-                // Mini popcorn bucket beside the cat while seated watching the video
-                blit_grid_bgra(
-                    &mut c.bgra,
-                    bw,
-                    bh,
-                    POPCORN_GRID,
-                    &c.cat_id,
-                    0,
-                    OVERLAY_RESERVE_PX + 23 * s,
-                    s,
-                    false,
                 );
             }
 
