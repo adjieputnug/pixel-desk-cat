@@ -25,7 +25,9 @@ Switch between 7 built-in pixel-art cats anytime from the system tray menu (your
 - **Unified Keyboard Cat & Free Roam:** Starts behind a mini pixel desk and keyboard, tapping paws as you type (both paws on `Space`/`Enter`), blinking, and counting session taps. After 30 seconds idle (or anytime with **Always Free Roam** enabled), it enters **Free Roam** — walking in 2D, running (**Run** & **Zoomies**), doing mini-hops, **jumping onto & perching on open windows/dialogs** (`wmctrl` + KDE KWin Wayland), and **running back fast to its desk** when typing or clicking resumes (full nap after 10 minutes).
 - **Multi-Cat Chaos, Injury & Bed-Rest Care:** Spawn multiple cats at once via **Add Cat** / **Remove Last Cat**, `--count N`, or `--cats model1,model2`. Occasionally when roaming cats collide, they swirl into a cartoon **Tom & Jerry dust cloud** (`POW!`, `BAM!`, `BONK!`, `WHACK!`, `RUSUH!`) — one cat ends up **injured** (forehead bandage, orbiting dizzy stars, `OUCH!` bubble), and if a cat fights too often, it lies down in a cozy **care bed** (`PET_BED`) with a floating healing cross while the other cat comes over to nurse it back to health (`GET WELL!`, `SORRY!`, `CARE!`)!
 - **Cursor Play:** Toggle **Cursor Play** in the tray menu to make your cats chase your mouse cursor in 2D across the screen and celebrate when catching it (`GOTCHA!`, `POUNCE!`, `BAP!`, `TAG!`).
-- **Watch Video Mode:** When a video is playing (browser, VLC, mpv, etc. detected via MPRIS; pure-audio players and music sites are ignored), your cats stop roaming and fighting, walk cleanly to the **bottom-right corner** of the screen, and **sit still watching with a persistent `WATCHING!` bubble while rapidly munching popcorn** — returning to normal behavior as soon as the video pauses or stops.
+- **Watch Video & Listen Music Mode:** Automatically distinguishes **watching videos** vs **listening to music** (including music played on regular YouTube in your browser via MPRIS title/artist/album detection, plus Spotify, YouTube Music, SoundCloud, etc.):
+  - **Video:** Cats walk to the **bottom-right corner** and sit still with a persistent `WATCHING!` bubble while rapidly munching popcorn.
+  - **Music:** Cats walk to the **bottom-right corner**, put on **headphones**, keep a `SINGING!` bubble, and bop to the rhythm with floating pixel music notes (`♪` `♫`).
 - **Click-Through (Pass Clicks):** Enabled by default (`Click-Through (Pass Clicks)`) using X11 input shape so mouse clicks pass cleanly to apps underneath; toggle it off anytime in the tray if you want to drag or click-to-pet directly.
 - **Tray-Only & Single-Instance:** Runs quietly in the system tray (`ksni`) without cluttering the taskbar or pager, and uses a single-instance lock (`$XDG_RUNTIME_DIR/pixel-desk-cat.lock`) to prevent duplicate processes.
 - **Persistent preferences:** Saves your selected cat model, `"cats"` list, scale (`2x`–`5x`), and toggles in `~/.config/pixel-desk-cat/config.json`.
@@ -46,6 +48,7 @@ All controls are accessible from the **Pixel Desk Cat** system tray icon:
 | **Click-Through (Pass Clicks)** | Let mouse clicks pass through cat windows *(on by default)* |
 | **Jump on Windows** | Allow roaming cats to jump onto and walk across open windows/dialogs |
 | **Watch Video Mode** | Cats walk to the bottom-right corner and watch (`WATCHING!` + popcorn) while a video plays |
+| **Listen Music Mode** | Cats wear headphones and sing (`SINGING!` + `♪` `♫`) when music or YouTube music plays |
 | **Show Tap Counter** | Toggle the key/click counter badge at the desk |
 | **Reset Tap Counter** | Reset the session tap counter back to `0` |
 | **Always on Top** | Keep cat windows above other windows |
@@ -104,6 +107,7 @@ Preferences are stored automatically in `~/.config/pixel-desk-cat/config.json`. 
   "always_on_top": true,
   "jump_on_windows": true,
   "watch_video": true,
+  "listen_music": true,
   "click_through": true,
   "cursor_play": false,
   "always_roam": false
