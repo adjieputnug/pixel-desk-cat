@@ -1,19 +1,37 @@
-//! Background MPRIS media watcher.
+//! Background MPRIS media watcher distinguishing Video vs Music playback.
 //!
 //! Polls the user D-Bus session (`busctl`, with a `playerctl` fallback) and
-//! sets an atomic flag whenever a *video-capable* player (browser, VLC, mpv, ...)
-//! reports `PlaybackStatus = Playing`. Pure-audio players and audio-only
-//! sites (music streaming) are ignored so cats only "watch" actual videos.
+//! updates an atomic `MediaActivity` state (`None`, `Video`, or `Music`).
+//! Also detects music played on regular YouTube in browsers via MPRIS metadata
+//! (`xesam:title`, `xesam:artist`, `xesam:album`, and `xesam:url`).
 
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 
-/// MPRIS names of pure-audio players that must never trigger video watching.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum MediaActivity {
+    None = 0,
+    Video = 1,
+    Music = 2,
+}
+
+impl MediaActivity {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Video,
+            2 => Self::Music,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Dedicated pure-audio music players.
 const AUDIO_ONLY_PLAYERS: &[&str] = &[
     "spotify",
     "rhythmbox",
@@ -26,19 +44,12 @@ const AUDIO_ONLY_PLAYERS: &[&str] = &[
     "mpd",
     "amberol",
     "g4music",
+    "tidal",
+    "deezer",
 ];
 
-/// MPRIS names of browsers and video-capable players.
-const VIDEO_CAPABLE_PLAYERS: &[&str] = &[
-    "chromium",
-    "chrome",
-    "firefox",
-    "brave",
-    "edge",
-    "vivaldi",
-    "opera",
-    "zen",
-    "librewolf",
+/// Dedicated video players.
+const VIDEO_PLAYERS: &[&str] = &[
     "vlc",
     "mpv",
     "haruna",
@@ -54,8 +65,88 @@ const VIDEO_CAPABLE_PLAYERS: &[&str] = &[
     "freetube",
 ];
 
-/// URLs (from `xesam:url` metadata) that are audio-only streaming sites.
-const AUDIO_ONLY_URLS: &[&str] = &["music.youtube.com", "open.spotify.com", "soundcloud.com"];
+/// Browsers that can play either videos or music (e.g. regular YouTube).
+const BROWSER_PLAYERS: &[&str] = &[
+    "chromium",
+    "chrome",
+    "firefox",
+    "brave",
+    "edge",
+    "vivaldi",
+    "opera",
+    "zen",
+    "librewolf",
+];
+
+/// Audio-only streaming URLs.
+const AUDIO_ONLY_URLS: &[&str] = &[
+    "music.youtube.com",
+    "open.spotify.com",
+    "soundcloud.com",
+    "bandcamp.com",
+    "tidal.com",
+    "deezer.com",
+];
+
+/// Keywords in title/artist indicating music (including regular YouTube music uploads).
+const MUSIC_KEYWORDS: &[&str] = &[
+    "official music video",
+    "music video",
+    "official audio",
+    "official video",
+    "lyric",
+    "lirik",
+    "remix",
+    "re-edit",
+    "special edit",
+    "extended mix",
+    "radio edit",
+    "club mix",
+    "dj mix",
+    "mashup",
+    "acoustic",
+    "unplugged",
+    "instrumental",
+    "karaoke",
+    "cover",
+    "feat.",
+    "ft.",
+    "soundtrack",
+    "ost",
+    "lofi",
+    "lo-fi",
+    "beats to",
+    "playlist",
+    "mixtape",
+    "full album",
+    "live session",
+    "tiny desk",
+    "boiler room",
+    "vevo",
+    " - topic",
+];
+
+/// Strong non-music video keywords so `"Topic - Tutorial"` stays Video.
+const NON_MUSIC_KEYWORDS: &[&str] = &[
+    "tutorial",
+    "review",
+    "unboxing",
+    "gameplay",
+    "walkthrough",
+    "podcast",
+    "episode",
+    "vlog",
+    "news",
+    "trailer",
+    "reaction",
+    "explained",
+    "how to",
+    "course",
+    "lecture",
+    "interview",
+    "documentary",
+    "highlights",
+];
 
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(cmd).args(args).output().ok()?;
@@ -73,7 +164,79 @@ fn have(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns `(player_name_lowercase, metadata_lowercase)` for every player that is currently Playing.
+/// Extract the quoted string value following an MPRIS `busctl` key like `"xesam:title" s "..."`.
+fn extract_busctl_str(meta: &str, key: &str) -> String {
+    let needle = format!("\"{key}\"");
+    let Some(pos) = meta.find(&needle) else {
+        return String::new();
+    };
+    let rest = &meta[pos + needle.len()..];
+    // Find first quoted value after type marker (`s "..."` or `as 1 "..."`)
+    let Some(q1) = rest.find('"') else {
+        return String::new();
+    };
+    let after_q1 = &rest[q1 + 1..];
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in after_q1.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn classify_player(name: &str, metadata: &str) -> MediaActivity {
+    let name_l = name.to_ascii_lowercase();
+    let meta_l = metadata.to_ascii_lowercase();
+
+    if AUDIO_ONLY_PLAYERS.iter().any(|p| name_l.contains(p)) {
+        return MediaActivity::Music;
+    }
+    if AUDIO_ONLY_URLS.iter().any(|u| meta_l.contains(u)) {
+        return MediaActivity::Music;
+    }
+    if VIDEO_PLAYERS.iter().any(|p| name_l.contains(p)) {
+        return MediaActivity::Video;
+    }
+    if BROWSER_PLAYERS.iter().any(|p| name_l.contains(p)) {
+        let title = extract_busctl_str(metadata, "xesam:title").to_ascii_lowercase();
+        let artist = extract_busctl_str(metadata, "xesam:artist").to_ascii_lowercase();
+        let album = extract_busctl_str(metadata, "xesam:album").to_ascii_lowercase();
+        // Fallback combined haystack if metadata came from playerctl plain lines
+        let combined = if title.is_empty() && artist.is_empty() {
+            meta_l.clone()
+        } else {
+            format!("{title} {artist}")
+        };
+
+        if !album.trim().is_empty() {
+            return MediaActivity::Music;
+        }
+        if MUSIC_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
+            return MediaActivity::Music;
+        }
+        let has_dash_song_pattern = if title.is_empty() {
+            meta_l.contains(" - ")
+        } else {
+            title.contains(" - ")
+        };
+        if has_dash_song_pattern && !NON_MUSIC_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
+            return MediaActivity::Music;
+        }
+        return MediaActivity::Video;
+    }
+
+    MediaActivity::None
+}
+
 fn playing_players(use_busctl: bool) -> Vec<(String, String)> {
     let mut result = Vec::new();
 
@@ -116,7 +279,7 @@ fn playing_players(use_busctl: bool) -> Vec<(String, String)> {
                 ],
             )
             .unwrap_or_default();
-            result.push((name.to_ascii_lowercase(), metadata.to_ascii_lowercase()));
+            result.push((name.to_string(), metadata));
         }
     } else if let Some(names) = run("playerctl", &["-l"]) {
         for name in names.lines().map(str::trim).filter(|n| !n.is_empty()) {
@@ -126,27 +289,27 @@ fn playing_players(use_busctl: bool) -> Vec<(String, String)> {
             if status.trim() != "Playing" {
                 continue;
             }
+            let title = run("playerctl", &["-p", name, "metadata", "xesam:title"]).unwrap_or_default();
+            let artist = run("playerctl", &["-p", name, "metadata", "xesam:artist"]).unwrap_or_default();
+            let album = run("playerctl", &["-p", name, "metadata", "xesam:album"]).unwrap_or_default();
             let url = run("playerctl", &["-p", name, "metadata", "xesam:url"]).unwrap_or_default();
-            result.push((name.to_ascii_lowercase(), url.to_ascii_lowercase()));
+            let meta = format!(
+                "\"xesam:title\" s \"{}\" \"xesam:artist\" as 1 \"{}\" \"xesam:album\" s \"{}\" \"xesam:url\" s \"{}\"",
+                title.trim(),
+                artist.trim(),
+                album.trim(),
+                url.trim()
+            );
+            result.push((name.to_string(), meta));
         }
     }
 
     result
 }
 
-fn is_video_player(name: &str, metadata: &str) -> bool {
-    if AUDIO_ONLY_PLAYERS.iter().any(|p| name.contains(p)) {
-        return false;
-    }
-    if !VIDEO_CAPABLE_PLAYERS.iter().any(|p| name.contains(p)) {
-        return false;
-    }
-    !AUDIO_ONLY_URLS.iter().any(|u| metadata.contains(u))
-}
-
-/// Spawn the polling thread and return the shared "is watching video" flag.
-pub fn start_media_watcher() -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
+/// Spawn the MPRIS polling thread and return the shared `MediaActivity` atomic (`u8`).
+pub fn start_media_watcher() -> Arc<AtomicU8> {
+    let flag = Arc::new(AtomicU8::new(MediaActivity::None as u8));
     let thread_flag = Arc::clone(&flag);
 
     thread::spawn(move || {
@@ -156,13 +319,56 @@ pub fn start_media_watcher() -> Arc<AtomicBool> {
             return;
         }
         loop {
-            let watching = playing_players(use_busctl)
-                .iter()
-                .any(|(name, meta)| is_video_player(name, meta));
-            thread_flag.store(watching, Ordering::Relaxed);
+            let mut detected = MediaActivity::None;
+            for (name, meta) in playing_players(use_busctl) {
+                let kind = classify_player(&name, &meta);
+                if kind == MediaActivity::Music {
+                    detected = MediaActivity::Music;
+                    break;
+                }
+                if kind == MediaActivity::Video {
+                    detected = MediaActivity::Video;
+                }
+            }
+            thread_flag.store(detected as u8, Ordering::Relaxed);
             thread::sleep(POLL_INTERVAL);
         }
     });
 
     flag
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_regular_youtube_music_edit() {
+        let meta = r#"a{sv} 6 "mpris:length" x 382981000 "xesam:album" s "" "xesam:artist" as 1 "Tony Mendes" "xesam:title" s "Chic - I Want Your Love (Shane D Special Edit - Tony Mendes Video Re-Edit)""#;
+        assert_eq!(
+            classify_player("org.mpris.MediaPlayer2.chromium.instance2", meta),
+            MediaActivity::Music
+        );
+    }
+
+    #[test]
+    fn detects_tutorial_as_video() {
+        let meta = r#"a{sv} 3 "xesam:album" s "" "xesam:artist" as 1 "CodeChannel" "xesam:title" s "Rust Ownership Tutorial - Complete Guide""#;
+        assert_eq!(
+            classify_player("org.mpris.MediaPlayer2.chromium.instance2", meta),
+            MediaActivity::Video
+        );
+    }
+
+    #[test]
+    fn detects_spotify_and_vlc() {
+        assert_eq!(
+            classify_player("org.mpris.MediaPlayer2.spotify", ""),
+            MediaActivity::Music
+        );
+        assert_eq!(
+            classify_player("org.mpris.MediaPlayer2.vlc", ""),
+            MediaActivity::Video
+        );
+    }
 }

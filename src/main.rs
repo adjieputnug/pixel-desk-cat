@@ -28,6 +28,7 @@ use x11rb::protocol::Event;
 use x11rb::wrapper::ConnectionExt as _;
 
 use input_evdev::{start_evdev_listener, InputKind};
+use media_watcher::MediaActivity;
 use pixel_font::{badge_width, draw_badge};
 use png_icon::write_rgba_png;
 use sprites_data::*;
@@ -96,6 +97,8 @@ struct CatConfig {
     always_roam: bool,
     #[serde(default = "default_true")]
     watch_video: bool,
+    #[serde(default = "default_true")]
+    listen_music: bool,
 }
 
 fn default_cat() -> String {
@@ -120,6 +123,7 @@ impl Default for CatConfig {
             cursor_play: false,
             always_roam: false,
             watch_video: true,
+            listen_music: true,
         }
     }
 }
@@ -255,6 +259,7 @@ fn save_config(cfg: &CatConfig) {
     map.insert("always_on_top".into(), Value::Bool(cfg.always_on_top));
     map.insert("jump_on_windows".into(), Value::Bool(cfg.jump_on_windows));
     map.insert("watch_video".into(), Value::Bool(cfg.watch_video));
+    map.insert("listen_music".into(), Value::Bool(cfg.listen_music));
     map.insert("click_through".into(), Value::Bool(cfg.click_through));
     map.insert("cursor_play".into(), Value::Bool(cfg.cursor_play));
     map.insert("always_roam".into(), Value::Bool(cfg.always_roam));
@@ -503,6 +508,7 @@ enum TrayCmd {
     ToggleAlwaysOnTop(bool),
     ToggleJumpOnWindows(bool),
     ToggleWatchVideo(bool),
+    ToggleListenMusic(bool),
     QuitAll,
 }
 
@@ -696,6 +702,16 @@ impl ksni::Tray for CatTray {
                 activate: Box::new(|this: &mut Self, _| {
                     this.cfg.watch_video = !this.cfg.watch_video;
                     let _ = this.tx.send(TrayCmd::ToggleWatchVideo(this.cfg.watch_video));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "Listen Music Mode".into(),
+                checked: self.cfg.listen_music,
+                activate: Box::new(|this: &mut Self, _| {
+                    this.cfg.listen_music = !this.cfg.listen_music;
+                    let _ = this.tx.send(TrayCmd::ToggleListenMusic(this.cfg.listen_music));
                 }),
                 ..Default::default()
             }
@@ -957,6 +973,7 @@ struct CatEntity {
     bed_ticks: u32,
     caring_for: Option<usize>,
     watching: bool,
+    singing: bool,
 
     dragging: bool,
     moved_during_drag: bool,
@@ -1068,6 +1085,7 @@ impl CatEntity {
             bed_ticks: 0,
             caring_for: None,
             watching: false,
+            singing: false,
             dragging: false,
             moved_during_drag: false,
             drag_start_root: (0, 0),
@@ -1101,8 +1119,8 @@ impl CatEntity {
 
     fn wake_up(&mut self, conn: &impl Connection, cfg: &CatConfig) {
         self.last_activity = Instant::now();
-        if self.watching {
-            // Stay seated and keep watching the video; typing/clicking must not interrupt
+        if self.watching || self.singing {
+            // Stay seated and keep watching/singing; typing/clicking must not interrupt
             self.is_sleeping = false;
             return;
         }
@@ -1421,6 +1439,10 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     cfg.watch_video = val;
                     save_config(&cfg);
                 }
+                TrayCmd::ToggleListenMusic(val) => {
+                    cfg.listen_music = val;
+                    save_config(&cfg);
+                }
                 TrayCmd::QuitAll => return,
             }
         }
@@ -1519,7 +1541,9 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
         }
 
         let now = Instant::now();
-        let watching_now = cfg.watch_video && watch_flag.load(Ordering::Relaxed);
+        let media_activity = MediaActivity::from_u8(watch_flag.load(Ordering::Relaxed));
+        let desired_sing = cfg.listen_music && media_activity == MediaActivity::Music;
+        let desired_watch = !desired_sing && cfg.watch_video && media_activity == MediaActivity::Video;
 
         let snap: Vec<(usize, i32, i32, bool, bool, Instant, u32)> = cats
             .iter()
@@ -1536,7 +1560,8 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         && c.injured_ticks == 0
                         && c.bed_ticks == 0
                         && c.caring_for.is_none()
-                        && !c.watching,
+                        && !c.watching
+                        && !c.singing,
                     c.pet_state != PetState::Jump && c.pet_state != PetState::Fall,
                     c.chaos_cooldown_until,
                     c.fight_ticks,
@@ -1556,17 +1581,16 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 cats[i].play_bubble_ticks -= 1;
             }
 
-            // Watch Video Mode: sit quietly and watch along while a video is playing
-            let can_watch = watching_now
+            // Media Mode: sit in bottom-right corner to watch video or sing with headphones
+            let can_media = (desired_sing || desired_watch)
                 && !cfg.cursor_play
                 && !cats[i].dragging
                 && cats[i].bed_ticks == 0
                 && cats[i].injured_ticks == 0
                 && cats[i].caring_for.is_none()
                 && cats[i].fight_ticks == 0;
-            if can_watch {
-                if !cats[i].watching {
-                    cats[i].watching = true;
+            if can_media {
+                if !cats[i].watching && !cats[i].singing {
                     cats[i].is_sleeping = false;
                     cats[i].returning_to_desk = false;
                     cats[i].play_mode = PlayMode::None;
@@ -1579,21 +1603,23 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         cats[i].resize_if_needed(&conn, cfg.click_through);
                     }
                 }
+                cats[i].singing = desired_sing;
+                cats[i].watching = desired_watch;
                 cats[i].last_activity = now;
                 cats[i].is_sleeping = false;
                 cats[i].current_ledge = None;
-                cats[i].play_bubble_text = "WATCHING!";
+                cats[i].play_bubble_text = if desired_sing { "SINGING!" } else { "WATCHING!" };
                 cats[i].play_bubble_ticks = 2;
 
                 let offset_x = ((i as i32) * (cats[i].w as i32 + 12)) % 900;
-                let watch_x = (screen_w - cats[i].w as i32 - 32 - offset_x)
+                let spot_x = (screen_w - cats[i].w as i32 - 32 - offset_x)
                     .clamp(0, (screen_w - cats[i].w as i32).max(0));
-                let watch_y = (screen_h - cats[i].h as i32 - 56).max(0);
-                let dx = watch_x - cats[i].win_x;
-                let dy = watch_y - cats[i].win_y;
+                let spot_y = (screen_h - cats[i].h as i32 - 56).max(0);
+                let dx = spot_x - cats[i].win_x;
+                let dy = spot_y - cats[i].win_y;
                 let step = (cats[i].scale as i32 * 3).max(8);
                 if dx.abs() <= step && dy.abs() <= step {
-                    cats[i].move_to(&conn, watch_x, watch_y);
+                    cats[i].move_to(&conn, spot_x, spot_y);
                     cats[i].pet_state = PetState::Sit;
                 } else {
                     if dx != 0 {
@@ -1605,8 +1631,9 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     cats[i].pet_state = PetState::Walk;
                 }
                 continue;
-            } else if cats[i].watching {
+            } else if cats[i].watching || cats[i].singing {
                 cats[i].watching = false;
+                cats[i].singing = false;
                 cats[i].play_bubble_ticks = 0;
                 cats[i].last_activity = now;
                 if !cfg.always_roam && !cfg.cursor_play && cats[i].desk_pos.is_some() {
@@ -2360,13 +2387,20 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     false,
                 );
             } else {
-                let flip = c.pet_dir < 0 && !(c.watching && c.pet_state == PetState::Sit);
+                let flip = c.pet_dir < 0 && !((c.watching || c.singing) && c.pet_state == PetState::Sit);
                 let sprite = match c.pet_state {
-                    _ if c.watching && c.pet_state == PetState::Walk => {
+                    _ if (c.watching || c.singing) && c.pet_state == PetState::Walk => {
                         if (tick / 2) % 2 == 0 {
                             PET_WALK_1
                         } else {
                             PET_WALK_2
+                        }
+                    }
+                    _ if c.singing => {
+                        if (tick / 5) % 2 == 0 {
+                            PET_SING_1
+                        } else {
+                            PET_SING_2
                         }
                     }
                     _ if c.watching => {
@@ -2435,6 +2469,27 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     0,
                     OVERLAY_RESERVE_PX + 23 * s,
                     s,
+                    false,
+                );
+            }
+
+            if c.singing && c.pet_state == PetState::Sit && c.idle_roaming && c.fight_ticks == 0 {
+                // Floating pixel music notes rising on both sides while singing
+                let ns = s.saturating_sub(1).max(1);
+                let p1 = (tick % 18) as usize;
+                let p2 = ((tick + 9) % 18) as usize;
+                let y1 = OVERLAY_RESERVE_PX.saturating_sub(4).saturating_sub(p1 / 2);
+                let y2 = OVERLAY_RESERVE_PX.saturating_sub(2).saturating_sub(p2 / 2);
+                blit_grid_bgra(&mut c.bgra, bw, bh, MUSIC_NOTE_1, &c.cat_id, 2 * s, y1, ns, false);
+                blit_grid_bgra(
+                    &mut c.bgra,
+                    bw,
+                    bh,
+                    MUSIC_NOTE_2,
+                    &c.cat_id,
+                    bw.saturating_sub(8 * ns + 2 * s),
+                    y2,
+                    ns,
                     false,
                 );
             }
