@@ -1,34 +1,31 @@
 //! Background MPRIS media watcher distinguishing Video vs Music playback.
 //!
 //! Polls the user D-Bus session (`busctl`, with a `playerctl` fallback) and
-//! updates an atomic `MediaActivity` state (`None`, `Video`, or `Music`).
+//! updates a shared `MediaState` containing `MediaActivity` (`None`, `Video`,
+//! or `Music`) and the currently playing cleaned `title`.
 //! Also detects music played on regular YouTube in browsers via MPRIS metadata
 //! (`xesam:title`, `xesam:artist`, `xesam:album`, and `xesam:url`).
 
 use std::process::Command;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u8)]
 pub enum MediaActivity {
+    #[default]
     None = 0,
     Video = 1,
     Music = 2,
 }
 
-impl MediaActivity {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Video,
-            2 => Self::Music,
-            _ => Self::None,
-        }
-    }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaState {
+    pub activity: MediaActivity,
+    pub title: String,
 }
 
 /// Dedicated pure-audio music players.
@@ -193,6 +190,29 @@ fn extract_busctl_str(meta: &str, key: &str) -> String {
     out
 }
 
+/// Strip noisy browser/player suffixes and normalize whitespace for bubble display.
+pub fn clean_media_title(raw: &str) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut trimmed = normalized.as_str();
+    for suffix in [
+        " - YouTube Music",
+        " - YouTube",
+        " | YouTube",
+        " — YouTube",
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(suffix) {
+            trimmed = prefix.trim();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Extract and clean `xesam:title` from MPRIS metadata.
+pub fn extract_player_title(metadata: &str) -> String {
+    let raw = extract_busctl_str(metadata, "xesam:title");
+    clean_media_title(&raw)
+}
+
 pub fn classify_player(name: &str, metadata: &str) -> MediaActivity {
     let name_l = name.to_ascii_lowercase();
     let meta_l = metadata.to_ascii_lowercase();
@@ -307,10 +327,10 @@ fn playing_players(use_busctl: bool) -> Vec<(String, String)> {
     result
 }
 
-/// Spawn the MPRIS polling thread and return the shared `MediaActivity` atomic (`u8`).
-pub fn start_media_watcher() -> Arc<AtomicU8> {
-    let flag = Arc::new(AtomicU8::new(MediaActivity::None as u8));
-    let thread_flag = Arc::clone(&flag);
+/// Spawn the MPRIS polling thread and return the shared `MediaState`.
+pub fn start_media_watcher() -> Arc<Mutex<MediaState>> {
+    let state = Arc::new(Mutex::new(MediaState::default()));
+    let thread_state = Arc::clone(&state);
 
     thread::spawn(move || {
         let use_busctl = have("busctl");
@@ -319,23 +339,31 @@ pub fn start_media_watcher() -> Arc<AtomicU8> {
             return;
         }
         loop {
-            let mut detected = MediaActivity::None;
+            let mut next_state = MediaState::default();
             for (name, meta) in playing_players(use_busctl) {
                 let kind = classify_player(&name, &meta);
                 if kind == MediaActivity::Music {
-                    detected = MediaActivity::Music;
+                    next_state = MediaState {
+                        activity: MediaActivity::Music,
+                        title: extract_player_title(&meta),
+                    };
                     break;
                 }
-                if kind == MediaActivity::Video {
-                    detected = MediaActivity::Video;
+                if kind == MediaActivity::Video && next_state.activity == MediaActivity::None {
+                    next_state = MediaState {
+                        activity: MediaActivity::Video,
+                        title: extract_player_title(&meta),
+                    };
                 }
             }
-            thread_flag.store(detected as u8, Ordering::Relaxed);
+            if let Ok(mut guard) = thread_state.lock() {
+                *guard = next_state;
+            }
             thread::sleep(POLL_INTERVAL);
         }
     });
 
-    flag
+    state
 }
 
 #[cfg(test)]
@@ -370,5 +398,12 @@ mod tests {
             classify_player("org.mpris.MediaPlayer2.vlc", ""),
             MediaActivity::Video
         );
+    }
+
+    #[test]
+    fn extracts_and_cleans_media_title() {
+        let meta = r#"a{sv} 2 "xesam:artist" as 1 "Channel" "xesam:title" s "Lofi   Beats  to Relax - YouTube""#;
+        assert_eq!(extract_player_title(meta), "Lofi Beats to Relax");
+        assert_eq!(clean_media_title("My   Track - YouTube Music"), "My Track");
     }
 }

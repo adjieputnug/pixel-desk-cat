@@ -12,7 +12,6 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,8 +27,11 @@ use x11rb::protocol::Event;
 use x11rb::wrapper::ConnectionExt as _;
 
 use input_evdev::{start_evdev_listener, InputKind};
-use media_watcher::MediaActivity;
-use pixel_font::{badge_width, draw_badge};
+use media_watcher::{MediaActivity, MediaState};
+use pixel_font::{
+    badge_width, draw_badge, draw_wrapped_badge, wrap_text, wrapped_badge_height,
+    wrapped_badge_width,
+};
 use png_icon::write_rgba_png;
 use sprites_data::*;
 use window_tracker::{Ledge, WindowTracker};
@@ -974,6 +976,7 @@ struct CatEntity {
     caring_for: Option<usize>,
     watching: bool,
     singing: bool,
+    media_bubble_text: String,
 
     dragging: bool,
     moved_during_drag: bool,
@@ -1086,6 +1089,7 @@ impl CatEntity {
             caring_for: None,
             watching: false,
             singing: false,
+            media_bubble_text: String::new(),
             dragging: false,
             moved_during_drag: false,
             drag_start_root: (0, 0),
@@ -1303,7 +1307,8 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
     let _ = conn.flush();
 
     let mut tracker = WindowTracker::new();
-    let watch_flag = media_watcher::start_media_watcher();
+    let media_state = media_watcher::start_media_watcher();
+    let mut cached_media = MediaState::default();
     let mut cached_ledges: Vec<Ledge> = Vec::new();
     let mut prev_keymap = [0u8; 32];
     let screen_w = screen.width_in_pixels as i32;
@@ -1541,7 +1546,10 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
         }
 
         let now = Instant::now();
-        let media_activity = MediaActivity::from_u8(watch_flag.load(Ordering::Relaxed));
+        if let Ok(guard) = media_state.try_lock() {
+            cached_media = guard.clone();
+        }
+        let media_activity = cached_media.activity;
         let desired_sing = cfg.listen_music && media_activity == MediaActivity::Music;
         let desired_watch = !desired_sing && cfg.watch_video && media_activity == MediaActivity::Video;
 
@@ -1608,8 +1616,15 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 cats[i].last_activity = now;
                 cats[i].is_sleeping = false;
                 cats[i].current_ledge = None;
-                cats[i].play_bubble_text = if desired_sing { "SINGING!" } else { "WATCHING!" };
-                cats[i].play_bubble_ticks = 2;
+                cats[i].play_bubble_text = "";
+                cats[i].play_bubble_ticks = 0;
+                cats[i].media_bubble_text = if !cached_media.title.is_empty() {
+                    cached_media.title.clone()
+                } else if desired_sing {
+                    "SINGING!".to_string()
+                } else {
+                    "WATCHING!".to_string()
+                };
 
                 let offset_x = ((i as i32) * (cats[i].w as i32 + 12)) % 900;
                 let spot_x = (screen_w - cats[i].w as i32 - 32 - offset_x)
@@ -1635,6 +1650,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 cats[i].watching = false;
                 cats[i].singing = false;
                 cats[i].play_bubble_ticks = 0;
+                cats[i].media_bubble_text.clear();
                 cats[i].last_activity = now;
                 if !cfg.always_roam && !cfg.cursor_play && cats[i].desk_pos.is_some() {
                     let desk_x = cats[i].desk_pos.map(|p| p.0).unwrap_or(cats[i].win_x);
@@ -2475,12 +2491,13 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             }
 
             if c.singing && c.pet_state == PetState::Sit && c.idle_roaming && c.fight_ticks == 0 {
-                // Larger floating pixel music notes rising on both sides while singing
+                // Larger floating pixel music notes rising beside the head (below wrapped title badge)
                 let ns = s + 1;
-                let p1 = (tick % 20) as usize;
-                let p2 = ((tick + 10) % 20) as usize;
-                let y1 = (OVERLAY_RESERVE_PX + 2 * s).saturating_sub(p1);
-                let y2 = (OVERLAY_RESERVE_PX + 2 * s).saturating_sub(p2);
+                let max_rise = 6 * s;
+                let p1 = ((tick % 16) as usize * max_rise) / 15;
+                let p2 = (((tick + 8) % 16) as usize * max_rise) / 15;
+                let y1 = (OVERLAY_RESERVE_PX + max_rise).saturating_sub(p1);
+                let y2 = (OVERLAY_RESERVE_PX + max_rise).saturating_sub(p2);
                 blit_grid_bgra(&mut c.bgra, bw, bh, MUSIC_NOTE_1, &c.cat_id, s, y1, ns, false);
                 blit_grid_bgra(
                     &mut c.bgra,
@@ -2532,7 +2549,31 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     );
                 }
 
-                if c.play_bubble_ticks > 0 && !c.play_bubble_text.is_empty() {
+                if !c.media_bubble_text.is_empty() && (c.watching || c.singing) {
+                    let max_chars = (((bw as i32 - 14) / 6).clamp(8, 22)) as usize;
+                    let lines = wrap_text(&c.media_bubble_text, max_chars, 3);
+                    let tw = wrapped_badge_width(&lines, 1);
+                    let th = wrapped_badge_height(&lines, 1);
+                    let bx = ((bw as i32 - tw) / 2).max(2);
+                    let by = (OVERLAY_RESERVE_PX as i32 - th - 2).clamp(2, 14);
+                    let border = if c.singing {
+                        (255, 133, 161, 255)
+                    } else {
+                        (255, 200, 87, 255)
+                    };
+                    draw_wrapped_badge(
+                        &mut c.bgra,
+                        bw,
+                        bh,
+                        bx,
+                        by,
+                        &lines,
+                        (48, 36, 28, 225),
+                        border,
+                        (255, 251, 240),
+                        1,
+                    );
+                } else if c.play_bubble_ticks > 0 && !c.play_bubble_text.is_empty() {
                     let tw = badge_width(c.play_bubble_text, 1);
                     let bx = ((bw as i32 - tw) / 2).max(2);
                     draw_badge(
