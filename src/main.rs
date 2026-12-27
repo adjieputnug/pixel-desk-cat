@@ -977,6 +977,9 @@ struct CatEntity {
     watching: bool,
     singing: bool,
     music_instrument: Option<u8>,
+    music_bag: Vec<u8>,
+    music_last_cat: Option<u8>,
+    music_last_guitar: Option<u8>,
     music_pose_until: Instant,
     music_typing_until: Option<Instant>,
     media_bubble_text: String,
@@ -1093,6 +1096,9 @@ impl CatEntity {
             watching: false,
             singing: false,
             music_instrument: None,
+            music_bag: Vec::new(),
+            music_last_cat: None,
+            music_last_guitar: None,
             music_pose_until: now,
             music_typing_until: None,
             media_bubble_text: String::new(),
@@ -1269,6 +1275,48 @@ impl CatEntity {
         };
         self.start_jump_to((tx, ty), None, 16);
         true
+    }
+}
+
+fn pick_next_music_pose(
+    bag: &mut Vec<u8>,
+    last_cat: &mut Option<u8>,
+    last_guitar: &mut Option<u8>,
+    rng: &mut Rng,
+) -> Option<u8> {
+    if bag.is_empty() {
+        *bag = vec![0, 1, 2, 3, 4];
+        for i in (1..bag.len()).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            bag.swap(i, j);
+        }
+        if let Some(prev) = *last_cat {
+            if bag.last() == Some(&prev) {
+                let swap_idx = (rng.next_u64() as usize) % (bag.len() - 1);
+                let last_idx = bag.len() - 1;
+                bag.swap(swap_idx, last_idx);
+            }
+        }
+    }
+
+    let cat = bag.pop().unwrap_or(4);
+    *last_cat = Some(cat);
+    match cat {
+        0 => {
+            let g = match *last_guitar {
+                Some(prev_g) if prev_g <= 2 => {
+                    let choices = [(prev_g + 1) % 3, (prev_g + 2) % 3];
+                    choices[(rng.next_u64() as usize) % 2]
+                }
+                _ => rng.range_i32(0, 2) as u8,
+            };
+            *last_guitar = Some(g);
+            Some(g)
+        }
+        1 => Some(3),
+        2 => Some(4),
+        3 => Some(5),
+        _ => None,
     }
 }
 
@@ -1621,13 +1669,15 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     }
                 }
                 if desired_sing && !cats[i].singing {
-                    cats[i].music_instrument = if rng.range_i32(0, 99) < 80 {
-                        Some(rng.range_i32(0, 5) as u8)
-                    } else {
-                        None
-                    };
-                    cats[i].music_pose_until =
-                        now + Duration::from_secs_f64(rng.range_f64(6.0, 11.0));
+                    let c = &mut cats[i];
+                    c.music_instrument = pick_next_music_pose(
+                        &mut c.music_bag,
+                        &mut c.music_last_cat,
+                        &mut c.music_last_guitar,
+                        &mut rng,
+                    );
+                    c.music_pose_until =
+                        now + Duration::from_secs_f64(rng.range_f64(6.0, 10.0));
                 } else if !desired_sing {
                     cats[i].music_instrument = None;
                 }
@@ -1685,25 +1735,19 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     cats[i].move_to(&conn, spot_x, spot_y);
                     cats[i].pet_state = PetState::Sit;
                     if desired_sing && now >= cats[i].music_pose_until {
-                        match cats[i].music_instrument {
-                            None => {
-                                cats[i].music_instrument = Some(rng.range_i32(0, 5) as u8);
-                                cats[i].music_pose_until =
-                                    now + Duration::from_secs_f64(rng.range_f64(7.0, 12.0));
-                            }
-                            Some(cur) => {
-                                if rng.range_i32(0, 99) < 30 {
-                                    cats[i].music_instrument = None;
-                                    cats[i].music_pose_until =
-                                        now + Duration::from_secs_f64(rng.range_f64(5.0, 8.0));
-                                } else {
-                                    let next = (cur + 1 + rng.range_i32(0, 4) as u8) % 6;
-                                    cats[i].music_instrument = Some(next);
-                                    cats[i].music_pose_until =
-                                        now + Duration::from_secs_f64(rng.range_f64(7.0, 12.0));
-                                }
-                            }
-                        }
+                        let c = &mut cats[i];
+                        c.music_instrument = pick_next_music_pose(
+                            &mut c.music_bag,
+                            &mut c.music_last_cat,
+                            &mut c.music_last_guitar,
+                            &mut rng,
+                        );
+                        let dur = if c.music_instrument.is_none() {
+                            rng.range_f64(5.0, 8.0)
+                        } else {
+                            rng.range_f64(6.5, 10.5)
+                        };
+                        c.music_pose_until = now + Duration::from_secs_f64(dur);
                     }
                 } else {
                     if dx != 0 {
@@ -2863,4 +2907,40 @@ fn main() {
     };
     let _tray_handle = tray.spawn();
     run_app(rx, cfg, startup_cats);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn category_of(pose: Option<u8>) -> u8 {
+        match pose {
+            Some(0..=2) => 0,
+            Some(3) => 1,
+            Some(4) => 2,
+            Some(5) => 3,
+            _ => 4,
+        }
+    }
+
+    #[test]
+    fn music_bag_covers_all_categories_without_consecutive_repeats() {
+        let mut rng = Rng(0x1234_5678_9ABC_DEF0);
+        let mut bag = Vec::new();
+        let mut last_cat = None;
+        let mut last_guitar = None;
+        let mut prev_cat = None;
+
+        for _cycle in 0..10 {
+            let mut seen = [false; 5];
+            for _ in 0..5 {
+                let pose = pick_next_music_pose(&mut bag, &mut last_cat, &mut last_guitar, &mut rng);
+                let cat = category_of(pose);
+                assert_ne!(Some(cat), prev_cat, "consecutive pose repeated category {cat}");
+                prev_cat = Some(cat);
+                seen[cat as usize] = true;
+            }
+            assert_eq!(seen, [true; 5], "each 5-pose bag must cover all 5 categories");
+        }
+    }
 }
