@@ -1,7 +1,7 @@
 # Pixel Desk Cat
 
 <p align="center">
-  <img src="assets/demo-v2.gif" alt="Pixel Desk Cat Demo" width="640">
+  <img src="assets/demo-v3.gif" alt="Pixel Desk Cat Demo" width="760">
 </p>
 
 An ultra-lightweight (~4 MB RAM), **100% pure Rust** pixelated **Keyboard Cat & Free-Roam Desktop Pet** for Linux (`x11rb` + `ksni`, zero Python/Qt runtime overhead). Works across Linux distributions on **X11** and **Wayland** (via XWayland + KWin Wayland scripting).
