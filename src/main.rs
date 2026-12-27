@@ -976,7 +976,7 @@ struct CatEntity {
     caring_for: Option<usize>,
     watching: bool,
     singing: bool,
-    music_guitar: Option<u8>,
+    music_instrument: Option<u8>,
     music_pose_until: Instant,
     music_typing_until: Option<Instant>,
     media_bubble_text: String,
@@ -1092,7 +1092,7 @@ impl CatEntity {
             caring_for: None,
             watching: false,
             singing: false,
-            music_guitar: None,
+            music_instrument: None,
             music_pose_until: now,
             music_typing_until: None,
             media_bubble_text: String::new(),
@@ -1621,15 +1621,15 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     }
                 }
                 if desired_sing && !cats[i].singing {
-                    cats[i].music_guitar = if rng.range_i32(0, 99) < 65 {
-                        Some(rng.range_i32(0, 2) as u8)
+                    cats[i].music_instrument = if rng.range_i32(0, 99) < 80 {
+                        Some(rng.range_i32(0, 5) as u8)
                     } else {
                         None
                     };
                     cats[i].music_pose_until =
-                        now + Duration::from_secs_f64(rng.range_f64(6.0, 12.0));
+                        now + Duration::from_secs_f64(rng.range_f64(6.0, 11.0));
                 } else if !desired_sing {
-                    cats[i].music_guitar = None;
+                    cats[i].music_instrument = None;
                 }
                 cats[i].singing = desired_sing;
                 cats[i].watching = desired_watch;
@@ -1685,14 +1685,24 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     cats[i].move_to(&conn, spot_x, spot_y);
                     cats[i].pet_state = PetState::Sit;
                     if desired_sing && now >= cats[i].music_pose_until {
-                        if cats[i].music_guitar.is_some() {
-                            cats[i].music_guitar = None;
-                            cats[i].music_pose_until =
-                                now + Duration::from_secs_f64(rng.range_f64(5.0, 9.0));
-                        } else {
-                            cats[i].music_guitar = Some(rng.range_i32(0, 2) as u8);
-                            cats[i].music_pose_until =
-                                now + Duration::from_secs_f64(rng.range_f64(7.0, 13.0));
+                        match cats[i].music_instrument {
+                            None => {
+                                cats[i].music_instrument = Some(rng.range_i32(0, 5) as u8);
+                                cats[i].music_pose_until =
+                                    now + Duration::from_secs_f64(rng.range_f64(7.0, 12.0));
+                            }
+                            Some(cur) => {
+                                if rng.range_i32(0, 99) < 30 {
+                                    cats[i].music_instrument = None;
+                                    cats[i].music_pose_until =
+                                        now + Duration::from_secs_f64(rng.range_f64(5.0, 8.0));
+                                } else {
+                                    let next = (cur + 1 + rng.range_i32(0, 4) as u8) % 6;
+                                    cats[i].music_instrument = Some(next);
+                                    cats[i].music_pose_until =
+                                        now + Duration::from_secs_f64(rng.range_f64(7.0, 12.0));
+                                }
+                            }
                         }
                     }
                 } else {
@@ -1708,7 +1718,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             } else if cats[i].watching || cats[i].singing {
                 cats[i].watching = false;
                 cats[i].singing = false;
-                cats[i].music_guitar = None;
+                cats[i].music_instrument = None;
                 cats[i].music_typing_until = None;
                 cats[i].play_bubble_ticks = 0;
                 cats[i].media_bubble_text.clear();
@@ -2563,18 +2573,21 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     flip,
                 );
                 if c.singing && c.pet_state == PetState::Sit && c.idle_roaming && c.fight_ticks == 0 {
-                    if let Some(g_idx) = c.music_guitar {
-                        let strum = (tick / 5) % 2 == 0;
-                        let guitar_grid = match g_idx {
-                            0 => if strum { GUITAR_LES_PAUL_1 } else { GUITAR_LES_PAUL_2 },
-                            1 => if strum { GUITAR_TELE_1 } else { GUITAR_TELE_2 },
-                            _ => if strum { GUITAR_STRAT_1 } else { GUITAR_STRAT_2 },
+                    if let Some(inst_idx) = c.music_instrument {
+                        let phase = (tick / 5) % 2 == 0;
+                        let inst_grid = match inst_idx {
+                            0 => if phase { GUITAR_LES_PAUL_1 } else { GUITAR_LES_PAUL_2 },
+                            1 => if phase { GUITAR_TELE_1 } else { GUITAR_TELE_2 },
+                            2 => if phase { GUITAR_STRAT_1 } else { GUITAR_STRAT_2 },
+                            3 => if phase { INSTR_DJ_1 } else { INSTR_DJ_2 },
+                            4 => if phase { INSTR_SYNTH_1 } else { INSTR_SYNTH_2 },
+                            _ => if phase { INSTR_DRUM_1 } else { INSTR_DRUM_2 },
                         };
                         blit_grid_bgra(
                             &mut c.bgra,
                             bw,
                             bh,
-                            guitar_grid,
+                            inst_grid,
                             &c.cat_id,
                             0,
                             OVERLAY_RESERVE_PX + 15 * s,
