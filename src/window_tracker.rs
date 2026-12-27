@@ -232,3 +232,117 @@ fn get_wmctrl_ledges() -> Vec<Ledge> {
     }
     ledges
 }
+
+/// Spawn a lightweight background watcher that streams exact compositor cursor
+/// coordinates from KDE Plasma 6 Wayland via `workspace.cursorPosChanged`.
+/// Works accurately for both touchpad & mouse over any Wayland/XWayland window.
+pub fn spawn_kwin_cursor_watcher(tx: std::sync::mpsc::Sender<(i32, i32)>) {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::thread;
+
+    thread::spawn(move || {
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let script_path = runtime_dir.join("pdc_kwin_cursor.js");
+        let plugin = "pdc_cursor_tracker";
+
+        let js = r#"
+let _pdcLast = 0;
+let _pdcX = -1;
+let _pdcY = -1;
+function _pdcEmit() {
+    const now = Date.now();
+    if (now - _pdcLast < 60) return;
+    const p = workspace.cursorPos;
+    const x = Math.round(p.x);
+    const y = Math.round(p.y);
+    if (x === _pdcX && y === _pdcY) return;
+    _pdcX = x;
+    _pdcY = y;
+    _pdcLast = now;
+    console.warn("PDC_CUR:" + x + "," + y);
+}
+if (typeof workspace.cursorPosChanged === "function") {
+    workspace.cursorPosChanged.connect(_pdcEmit);
+}
+_pdcEmit();
+"#;
+        if std::fs::write(&script_path, js).is_err() {
+            return;
+        }
+
+        let _ = Command::new("gdbus")
+            .args([
+                "call", "--session",
+                "--dest", "org.kde.KWin",
+                "--object-path", "/Scripting",
+                "--method", "org.kde.kwin.Scripting.unloadScript",
+                plugin,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let loaded = Command::new("gdbus")
+            .args([
+                "call", "--session",
+                "--dest", "org.kde.KWin",
+                "--object-path", "/Scripting",
+                "--method", "org.kde.kwin.Scripting.loadScript",
+                &script_path.to_string_lossy(),
+                plugin,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        if !loaded.map(|s| s.success()).unwrap_or(false) {
+            return;
+        }
+
+        let _ = Command::new("gdbus")
+            .args([
+                "call", "--session",
+                "--dest", "org.kde.KWin",
+                "--object-path", "/Scripting",
+                "--method", "org.kde.kwin.Scripting.start",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let Ok(mut child) = Command::new("journalctl")
+            .args([
+                "--user",
+                "-u", "plasma-kwin_wayland.service",
+                "-f", "-n", "0", "--no-pager",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+
+        if let Some(stdout) = child.stdout.take() {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(idx) = line.find("PDC_CUR:") {
+                    let coords = line[idx + "PDC_CUR:".len()..].trim();
+                    let mut parts = coords.split(',');
+                    if let (Some(xs), Some(ys)) = (parts.next(), parts.next())
+                        && let (Ok(x), Ok(y)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>())
+                    {
+                        if tx.send((x, y)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+}

@@ -1,4 +1,149 @@
-//! Tiny built-in 5x7 pixel bitmap font & pill badge renderer for BGRA buffers.
+//! Tiny built-in 5x7 pixel bitmap font & pill badge renderer for BGRA buffers,
+//! with automatic system-font Unicode fallback (Japanese, Korean, Chinese, etc.)
+//! powered by `fontdue`.
+
+use std::collections::HashSet;
+use std::fs;
+use std::process::Command;
+use std::sync::OnceLock;
+
+use fontdue::{Font, FontSettings};
+
+static FALLBACK_FONTS: OnceLock<Vec<Font>> = OnceLock::new();
+
+fn has_non_ascii(text: &str) -> bool {
+    text.chars().any(|c| !c.is_ascii())
+}
+
+fn load_fallback_fonts() -> &'static [Font] {
+    FALLBACK_FONTS.get_or_init(|| {
+        let mut paths: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for pattern in [
+            "sans-serif",
+            "sans-serif:lang=ja",
+            "sans-serif:lang=ko",
+            "sans-serif:lang=zh",
+            "sans-serif:lang=ar",
+            "sans-serif:lang=th",
+        ] {
+            if let Ok(out) = Command::new("fc-match")
+                .args(["-f", "%{file}\n", pattern])
+                .output()
+            {
+                if out.status.success() {
+                    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !p.is_empty() && seen.insert(p.clone()) {
+                        paths.push(p);
+                    }
+                }
+            }
+        }
+
+        for extra in [
+            "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+        ] {
+            let s = extra.to_string();
+            if seen.insert(s.clone()) {
+                paths.push(s);
+            }
+        }
+
+        let mut fonts = Vec::new();
+        for p in paths {
+            if let Ok(bytes) = fs::read(&p) {
+                let settings = FontSettings {
+                    collection_index: 0,
+                    scale: 16.0,
+                    ..FontSettings::default()
+                };
+                if let Ok(font) = Font::from_bytes(bytes, settings) {
+                    fonts.push(font);
+                }
+            }
+        }
+        fonts
+    })
+}
+
+fn find_font_for_char(ch: char) -> Option<&'static Font> {
+    let fonts = load_fallback_fonts();
+    fonts.iter().find(|f| f.lookup_glyph_index(ch) != 0).or_else(|| fonts.first())
+}
+
+fn unicode_px(scale: i32) -> f32 {
+    9.5 * scale.max(1) as f32
+}
+
+fn unicode_line_width(line: &str, px: f32) -> i32 {
+    let mut w: f32 = 0.0;
+    for ch in line.chars() {
+        if let Some(font) = find_font_for_char(ch) {
+            let metrics = font.metrics(ch, px);
+            w += metrics.advance_width;
+        } else {
+            w += px * 0.55;
+        }
+    }
+    w.ceil() as i32
+}
+
+#[inline]
+fn blend_px(buf: &mut [u8], bw: usize, bh: usize, x: i32, y: i32, fg: (u8, u8, u8), cov: u8) {
+    if cov == 0 || x < 0 || y < 0 {
+        return;
+    }
+    let (ux, uy) = (x as usize, y as usize);
+    if ux >= bw || uy >= bh {
+        return;
+    }
+    let idx = (uy * bw + ux) * 4;
+    let alpha = cov as u32;
+    let inv = 255 - alpha;
+    // Premultiplied BGRA blend
+    let dst_b = buf[idx] as u32;
+    let dst_g = buf[idx + 1] as u32;
+    let dst_r = buf[idx + 2] as u32;
+    let dst_a = buf[idx + 3] as u32;
+
+    buf[idx] = ((fg.2 as u32 * alpha + dst_b * inv) / 255) as u8;
+    buf[idx + 1] = ((fg.1 as u32 * alpha + dst_g * inv) / 255) as u8;
+    buf[idx + 2] = ((fg.0 as u32 * alpha + dst_r * inv) / 255) as u8;
+    buf[idx + 3] = (alpha + (dst_a * inv) / 255).min(255) as u8;
+}
+
+fn draw_unicode_line(
+    buf: &mut [u8],
+    bw: usize,
+    bh: usize,
+    start_x: i32,
+    baseline_y: i32,
+    line: &str,
+    fg: (u8, u8, u8),
+    px: f32,
+) {
+    let mut pen_x = start_x as f32;
+    for ch in line.chars() {
+        let Some(font) = find_font_for_char(ch) else {
+            pen_x += px * 0.55;
+            continue;
+        };
+        let (metrics, bitmap) = font.rasterize(ch, px);
+        let gx = pen_x.round() as i32 + metrics.xmin;
+        let gy = baseline_y - metrics.ymin - metrics.height as i32;
+        for row in 0..metrics.height {
+            for col in 0..metrics.width {
+                let cov = bitmap[row * metrics.width + col];
+                if cov > 0 {
+                    blend_px(buf, bw, bh, gx + col as i32, gy + row as i32, fg, cov);
+                }
+            }
+        }
+        pen_x += metrics.advance_width;
+    }
+}
 
 fn glyph(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
@@ -94,6 +239,10 @@ pub fn draw_badge(
         return;
     }
     let s = scale.max(1);
+    if has_non_ascii(text) {
+        draw_wrapped_badge(buf, bw, bh, x, y, &[text.to_string()], bg, border, fg, s);
+        return;
+    }
     let text_w = (chars.len() as i32 * 6 - 1) * s;
     let text_h = 7 * s;
     let pad_x = 5 * s;
@@ -140,12 +289,117 @@ pub fn draw_badge(
 }
 
 pub fn badge_width(text: &str, scale: i32) -> i32 {
-    let len = text.chars().count() as i32;
-    if len == 0 {
+    if text.is_empty() {
         return 0;
     }
     let s = scale.max(1);
+    if has_non_ascii(text) {
+        let px = unicode_px(s);
+        return unicode_line_width(text, px) + 8 * s;
+    }
+    let len = text.chars().count() as i32;
     (len * 6 - 1) * s + 10 * s
+}
+
+/// Word/character-wrap `text` using actual rendered pixel width so Unicode/CJK
+/// text (Japanese, Korean, Chinese, etc.) never clips in narrow roam windows.
+pub fn wrap_text_for_width(
+    text: &str,
+    max_badge_px: i32,
+    max_lines: usize,
+    scale: i32,
+) -> Vec<String> {
+    if max_lines == 0 || max_badge_px <= 0 {
+        return Vec::new();
+    }
+    let s = scale.max(1);
+    if !has_non_ascii(text) {
+        let max_chars = ((max_badge_px - 10 * s) / (6 * s)).max(4) as usize;
+        return wrap_text(text, max_chars, max_lines);
+    }
+
+    let px = unicode_px(s);
+    let max_content_px = (max_badge_px - 8 * s).max(16);
+    let cap_lines = max_lines.min(4);
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut overflow = false;
+
+    let push_token = |tok: &str,
+                      lines: &mut Vec<String>,
+                      current: &mut String,
+                      overflow: &mut bool| {
+        if *overflow {
+            return;
+        }
+        let candidate = if current.is_empty() {
+            tok.to_string()
+        } else {
+            format!("{current} {tok}")
+        };
+        if unicode_line_width(&candidate, px) <= max_content_px {
+            *current = candidate;
+            return;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(current));
+            if lines.len() >= cap_lines {
+                *overflow = true;
+                return;
+            }
+        }
+        // Place token, splitting character-by-character if wider than one line
+        let mut chunk = String::new();
+        for ch in tok.chars() {
+            chunk.push(ch);
+            if unicode_line_width(&chunk, px) > max_content_px {
+                if chunk.chars().count() > 1 {
+                    chunk.pop();
+                    lines.push(std::mem::take(&mut chunk));
+                    if lines.len() >= cap_lines {
+                        *overflow = true;
+                        return;
+                    }
+                    chunk.push(ch);
+                } else {
+                    lines.push(std::mem::take(&mut chunk));
+                    if lines.len() >= cap_lines {
+                        *overflow = true;
+                        return;
+                    }
+                }
+            }
+        }
+        *current = chunk;
+    };
+
+    for word in text.split_whitespace() {
+        push_token(word, &mut lines, &mut current, &mut overflow);
+        if overflow {
+            break;
+        }
+    }
+
+    if !current.is_empty() && lines.len() < cap_lines {
+        lines.push(current);
+    }
+
+    if overflow {
+        if let Some(last) = lines.last_mut() {
+            while !last.is_empty()
+                && unicode_line_width(&format!("{last}..."), px) > max_content_px
+            {
+                last.pop();
+            }
+            while last.ends_with(' ') {
+                last.pop();
+            }
+            last.push_str("...");
+        }
+    }
+
+    lines
 }
 
 /// Word-wrap `text` into at most `max_lines` lines of `max_chars` each,
@@ -227,6 +481,19 @@ pub fn wrap_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> 
 }
 
 pub fn wrapped_badge_width(lines: &[String], scale: i32) -> i32 {
+    let s = scale.max(1);
+    if lines.iter().any(|l| has_non_ascii(l)) {
+        let px = unicode_px(s);
+        let max_w = lines
+            .iter()
+            .map(|l| unicode_line_width(l, px))
+            .max()
+            .unwrap_or(0);
+        if max_w == 0 {
+            return 0;
+        }
+        return max_w + 8 * s;
+    }
     let max_len = lines
         .iter()
         .map(|l| l.chars().count() as i32)
@@ -235,7 +502,6 @@ pub fn wrapped_badge_width(lines: &[String], scale: i32) -> i32 {
     if max_len == 0 {
         return 0;
     }
-    let s = scale.max(1);
     (max_len * 6 - 1) * s + 10 * s
 }
 
@@ -245,8 +511,14 @@ pub fn wrapped_badge_height(lines: &[String], scale: i32) -> i32 {
     }
     let s = scale.max(1);
     let line_count = lines.len() as i32;
-    let line_gap = 2 * s;
+    if lines.iter().any(|l| has_non_ascii(l)) {
+        let pad_y = 2 * s;
+        let line_h = 11 * s;
+        let line_gap = 1 * s;
+        return line_count * line_h + (line_count - 1) * line_gap + pad_y * 2;
+    }
     let pad_y = 3 * s;
+    let line_gap = 2 * s;
     line_count * 7 * s + (line_count - 1) * line_gap + pad_y * 2
 }
 
@@ -285,6 +557,21 @@ pub fn draw_wrapped_badge(
         }
     }
 
+    if lines.iter().any(|l| has_non_ascii(l)) {
+        let pad_y = 2 * s;
+        let line_gap = 1 * s;
+        let px = unicode_px(s);
+        let line_h = 11 * s;
+        let baseline_offset = 9 * s;
+        let mut cy = y + pad_y;
+        for line in lines {
+            let line_w = unicode_line_width(line, px);
+            let start_x = x + (w - line_w) / 2;
+            draw_unicode_line(buf, bw, bh, start_x, cy + baseline_offset, line, fg, px);
+            cy += line_h + line_gap;
+        }
+        return;
+    }
     let pad_y = 3 * s;
     let line_gap = 2 * s;
     let mut cy = y + pad_y;
@@ -342,5 +629,49 @@ mod tests {
     fn wraps_single_long_token() {
         let lines = wrap_text("Supercalifragilistic", 8, 3);
         assert_eq!(lines, vec!["Supercal", "ifragili", "stic"]);
+    }
+
+    #[test]
+    fn renders_japanese_unicode_badge() {
+        let lines = vec!["Listening 夜に駆ける - YOASOBI".to_string()];
+        let bw = 300usize;
+        let bh = 40usize;
+        let mut buf = vec![0u8; bw * bh * 4];
+        draw_wrapped_badge(
+            &mut buf,
+            bw,
+            bh,
+            4,
+            4,
+            &lines,
+            (48, 36, 28, 225),
+            (255, 133, 161, 255),
+            (255, 251, 240),
+            1,
+        );
+        // Verify bright foreground pixels were rendered for Japanese glyphs
+        let bright_pixels = buf
+            .chunks_exact(4)
+            .filter(|px| px[2] > 160 && px[1] > 160 && px[0] > 160)
+            .count();
+        assert!(bright_pixels > 50, "expected rendered glyph pixels, got {bright_pixels}");
+    }
+
+    #[test]
+    fn wraps_japanese_to_fit_narrow_pet_window() {
+        let lines = wrap_text_for_width("Listening 君の前なら (With You)", 92, 5, 1);
+        assert!(!lines.is_empty());
+        assert!(
+            wrapped_badge_width(&lines, 1) <= 92,
+            "width too wide: {} for {:?}",
+            wrapped_badge_width(&lines, 1),
+            lines
+        );
+        assert!(
+            wrapped_badge_height(&lines, 1) <= 54,
+            "height too tall: {} for {:?}",
+            wrapped_badge_height(&lines, 1),
+            lines
+        );
     }
 }
