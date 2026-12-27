@@ -329,13 +329,13 @@ mod tests {
     #[test]
     fn wraps_long_title_with_ellipsis() {
         let lines = wrap_text(
-            "Chic - I Want Your Love (Shane D Special Edit - Tony Mendes Video Re-Edit)",
+            "Listening Chic - I Want Your Love (Shane D Special Edit - Tony Mendes Video Re-Edit) Extended",
             19,
-            3,
+            5,
         );
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 5);
         assert!(lines.iter().all(|l| l.chars().count() <= 19));
-        assert!(lines[2].ends_with("..."));
+        assert!(lines[4].ends_with("..."));
     }
 
     #[test]

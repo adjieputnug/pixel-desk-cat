@@ -36,7 +36,7 @@ use png_icon::write_rgba_png;
 use sprites_data::*;
 use window_tracker::{Ledge, WindowTracker};
 
-const OVERLAY_RESERVE_PX: usize = 36;
+const OVERLAY_RESERVE_PX: usize = 54;
 const IDLE_ROAM_TIMEOUT_SEC: u64 = 30;
 const IDLE_SLEEP_TIMEOUT_SEC: u64 = 600;
 const TAP_RESET_MS: u64 = 140;
@@ -976,6 +976,7 @@ struct CatEntity {
     caring_for: Option<usize>,
     watching: bool,
     singing: bool,
+    music_typing_until: Option<Instant>,
     media_bubble_text: String,
 
     dragging: bool,
@@ -1089,6 +1090,7 @@ impl CatEntity {
             caring_for: None,
             watching: false,
             singing: false,
+            music_typing_until: None,
             media_bubble_text: String::new(),
             dragging: false,
             moved_during_drag: false,
@@ -1161,6 +1163,9 @@ impl CatEntity {
     fn trigger_tap(&mut self, conn: &impl Connection, kind: InputKind, cfg: &CatConfig) {
         self.wake_up(conn, cfg);
         self.tap_count += 1;
+        if self.singing && matches!(kind, InputKind::Left | InputKind::Right | InputKind::Both) {
+            self.music_typing_until = Some(Instant::now() + Duration::from_secs(6));
+        }
         match kind {
             InputKind::Both => self.tap_side = 2,
             InputKind::Left => {
@@ -1618,13 +1623,41 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 cats[i].current_ledge = None;
                 cats[i].play_bubble_text = "";
                 cats[i].play_bubble_ticks = 0;
-                cats[i].media_bubble_text = if !cached_media.title.is_empty() {
-                    cached_media.title.clone()
+                cats[i].media_bubble_text = if cached_media.title.is_empty() {
+                    if desired_sing {
+                        "LISTENING!".to_string()
+                    } else {
+                        "WATCHING!".to_string()
+                    }
                 } else if desired_sing {
-                    "SINGING!".to_string()
+                    format!("Listening {}", cached_media.title)
                 } else {
-                    "WATCHING!".to_string()
+                    format!("Watching {}", cached_media.title)
                 };
+
+                let music_typing = desired_sing
+                    && cats[i]
+                        .music_typing_until
+                        .map(|t| now < t)
+                        .unwrap_or(false);
+
+                if music_typing {
+                    if cats[i].idle_roaming {
+                        cats[i].idle_roaming = false;
+                        cats[i].resize_if_needed(&conn, cfg.click_through);
+                    }
+                    let offset_x = ((i as i32) * (cats[i].w as i32 + 12)) % 900;
+                    let spot_x = (screen_w - cats[i].w as i32 - 32 - offset_x)
+                        .clamp(0, (screen_w - cats[i].w as i32).max(0));
+                    let spot_y = (screen_h - cats[i].h as i32 - 56).max(0);
+                    cats[i].move_to(&conn, spot_x, spot_y);
+                    cats[i].pet_state = PetState::Sit;
+                    continue;
+                } else if !cats[i].idle_roaming {
+                    cats[i].desk_pos = Some((cats[i].win_x, cats[i].win_y));
+                    cats[i].idle_roaming = true;
+                    cats[i].resize_if_needed(&conn, cfg.click_through);
+                }
 
                 let offset_x = ((i as i32) * (cats[i].w as i32 + 12)) % 900;
                 let spot_x = (screen_w - cats[i].w as i32 - 32 - offset_x)
@@ -1649,6 +1682,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             } else if cats[i].watching || cats[i].singing {
                 cats[i].watching = false;
                 cats[i].singing = false;
+                cats[i].music_typing_until = None;
                 cats[i].play_bubble_ticks = 0;
                 cats[i].media_bubble_text.clear();
                 cats[i].last_activity = now;
@@ -2391,6 +2425,19 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     s,
                     false,
                 );
+                if c.singing {
+                    blit_grid_bgra(
+                        &mut c.bgra,
+                        bw,
+                        bh,
+                        KB_HEADPHONES,
+                        &c.cat_id,
+                        0,
+                        OVERLAY_RESERVE_PX,
+                        s,
+                        false,
+                    );
+                }
                 blit_grid_bgra(
                     &mut c.bgra,
                     bw,
@@ -2490,7 +2537,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 );
             }
 
-            if c.singing && c.pet_state == PetState::Sit && c.idle_roaming && c.fight_ticks == 0 {
+            if c.singing && c.fight_ticks == 0 && (!c.idle_roaming || c.pet_state == PetState::Sit) {
                 // Larger floating pixel music notes rising beside the head (below wrapped title badge)
                 let ns = s + 1;
                 let max_rise = 6 * s;
@@ -2528,19 +2575,23 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
 
                 if c.is_sleeping {
                     let os = s.saturating_sub(1).max(1);
-                    let zy = if (tick / 10) % 2 == 0 { 6 } else { 12 };
+                    let z_base = OVERLAY_RESERVE_PX.saturating_sub(30);
+                    let zy = z_base + if (tick / 10) % 2 == 0 { 0 } else { 6 };
                     let zx = bw.saturating_sub(12 * os + 8);
                     blit_grid_bgra(&mut c.bgra, bw, bh, ZZZ_GRID, &c.cat_id, zx, zy, os, false);
                 }
 
-                if cfg.show_counter && !c.idle_roaming {
+                if cfg.show_counter
+                    && !c.idle_roaming
+                    && !(!c.media_bubble_text.is_empty() && (c.watching || c.singing))
+                {
                     let txt = c.tap_count.to_string();
                     draw_badge(
                         &mut c.bgra,
                         bw,
                         bh,
                         6,
-                        6,
+                        (OVERLAY_RESERVE_PX as i32 - 18).max(4),
                         &txt,
                         (43, 33, 30, 210),
                         (242, 140, 56, 255),
@@ -2550,12 +2601,13 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 }
 
                 if !c.media_bubble_text.is_empty() && (c.watching || c.singing) {
-                    let max_chars = (((bw as i32 - 14) / 6).clamp(8, 22)) as usize;
-                    let lines = wrap_text(&c.media_bubble_text, max_chars, 3);
+                    let max_chars = (((bw as i32 - 14) / 6).clamp(8, 28)) as usize;
+                    let lines = wrap_text(&c.media_bubble_text, max_chars, 5);
                     let tw = wrapped_badge_width(&lines, 1);
                     let th = wrapped_badge_height(&lines, 1);
                     let bx = ((bw as i32 - tw) / 2).max(2);
-                    let by = (OVERLAY_RESERVE_PX as i32 - th - 2).clamp(2, 14);
+                    let by = (OVERLAY_RESERVE_PX as i32 - th - 2)
+                        .clamp(2, (OVERLAY_RESERVE_PX as i32 - 15).max(2));
                     let border = if c.singing {
                         (255, 133, 161, 255)
                     } else {
@@ -2581,7 +2633,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         bw,
                         bh,
                         bx,
-                        4,
+                        (OVERLAY_RESERVE_PX as i32 - 18).max(4),
                         c.play_bubble_text,
                         (48, 36, 28, 225),
                         (255, 200, 87, 255),
