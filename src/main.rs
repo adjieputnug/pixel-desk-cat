@@ -29,7 +29,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use input_evdev::{start_evdev_listener, InputKind};
 use media_watcher::{MediaActivity, MediaState};
 use pixel_font::{
-    badge_width, draw_badge, draw_wrapped_badge, wrap_text, wrapped_badge_height,
+    badge_width, draw_badge, draw_wrapped_badge, wrap_text_for_width, wrapped_badge_height,
     wrapped_badge_width,
 };
 use png_icon::write_rgba_png;
@@ -37,6 +37,7 @@ use sprites_data::*;
 use window_tracker::{Ledge, WindowTracker};
 
 const OVERLAY_RESERVE_PX: usize = 54;
+const MAX_CATS: usize = 20;
 const IDLE_ROAM_TIMEOUT_SEC: u64 = 30;
 const IDLE_SLEEP_TIMEOUT_SEC: u64 = 600;
 const TAP_RESET_MS: u64 = 140;
@@ -568,7 +569,7 @@ impl ksni::Tray for CatTray {
             StandardItem {
                 label: "Random Cat".into(),
                 activate: Box::new(|this: &mut Self, _| {
-                    this.cat_count = (this.cat_count + 1).min(10);
+                    this.cat_count = (this.cat_count + 1).min(MAX_CATS);
                     let _ = this.tx.send(TrayCmd::AddCat(None));
                 }),
                 ..Default::default()
@@ -582,7 +583,7 @@ impl ksni::Tray for CatTray {
                 StandardItem {
                     label: label.into(),
                     activate: Box::new(move |this: &mut Self, _| {
-                        this.cat_count = (this.cat_count + 1).min(10);
+                        this.cat_count = (this.cat_count + 1).min(MAX_CATS);
                         let _ = this.tx.send(TrayCmd::AddCat(Some(cid_owned.clone())));
                     }),
                     ..Default::default()
@@ -959,6 +960,7 @@ struct CatEntity {
     play_target_idx: Option<usize>,
     play_bubble_text: &'static str,
     play_bubble_ticks: u32,
+    hover_alpha: u16,
     chaos_cooldown_until: Instant,
     cursor_catch_until: Instant,
 
@@ -976,6 +978,7 @@ struct CatEntity {
     caring_for: Option<usize>,
     watching: bool,
     singing: bool,
+    overflow_roam: bool,
     music_instrument: Option<u8>,
     music_bag: Vec<u8>,
     music_last_cat: Option<u8>,
@@ -1082,6 +1085,7 @@ impl CatEntity {
             play_target_idx: None,
             play_bubble_text: "",
             play_bubble_ticks: 0,
+            hover_alpha: 255,
             chaos_cooldown_until: now,
             cursor_catch_until: now,
             fight_ticks: 0,
@@ -1095,6 +1099,7 @@ impl CatEntity {
             caring_for: None,
             watching: false,
             singing: false,
+            overflow_roam: false,
             music_instrument: None,
             music_bag: Vec::new(),
             music_last_cat: None,
@@ -1151,7 +1156,7 @@ impl CatEntity {
         self.bed_ticks = 0;
         self.caring_for = None;
 
-        if cfg.always_roam || cfg.cursor_play {
+        if cfg.always_roam || self.overflow_roam || cfg.cursor_play {
             return;
         }
         if self.idle_roaming && !self.returning_to_desk {
@@ -1335,6 +1340,83 @@ fn pick_distinct_cat(cats: &[CatEntity], rng: &mut Rng) -> String {
     pool[(rng.next_u64() as usize) % pool.len()].to_string()
 }
 
+fn compute_row_slot_x(idx: usize, count: usize, cat_w: i32, screen_w: i32) -> i32 {
+    let margin = 16;
+    let right_x = (screen_w - cat_w - margin).max(0);
+    if count <= 1 {
+        return right_x;
+    }
+    let left_x = margin.min(right_x);
+    let span = right_x - left_x;
+    let cozy_step = cat_w + 10;
+    if ((count - 1) as i32) * cozy_step <= span {
+        right_x - (idx as i32) * cozy_step
+    } else {
+        right_x - ((idx as i32) * span) / ((count - 1) as i32)
+    }
+}
+
+fn max_keyboard_slots(screen_w: i32, scale: u16) -> usize {
+    let kb_w = win_dims(scale, false).0 as i32;
+    let usable = (screen_w - 32).max(kb_w);
+    let slot_step = kb_w + 10;
+    ((usable + 10) / slot_step).max(1) as usize
+}
+
+fn enforce_keyboard_capacity(
+    cats: &mut [CatEntity],
+    conn: &impl Connection,
+    cfg: &CatConfig,
+    screen_w: i32,
+) {
+    if cfg.always_roam {
+        for c in cats.iter_mut() {
+            c.overflow_roam = false;
+        }
+        return;
+    }
+    let limit = max_keyboard_slots(screen_w, cfg.scale);
+    for (idx, c) in cats.iter_mut().enumerate() {
+        let should_overflow = idx >= limit;
+        c.overflow_roam = should_overflow;
+        if should_overflow {
+            c.returning_to_desk = false;
+            if !c.idle_roaming {
+                c.idle_roaming = true;
+                c.resize_if_needed(conn, cfg.click_through);
+            }
+            c.pet_state = PetState::Walk;
+        }
+    }
+}
+
+fn relayout_desk_positions(
+    cats: &mut [CatEntity],
+    conn: &impl Connection,
+    cfg: &CatConfig,
+    screen_w: i32,
+    screen_h: i32,
+) {
+    if cats.is_empty() || cfg.always_roam {
+        return;
+    }
+    let (kb_w, kb_h) = win_dims(cfg.scale, false);
+    let desk_y = (screen_h - kb_h as i32 - 56).max(0);
+    let kb_total = cats.iter().filter(|c| !c.overflow_roam).count().max(1);
+    let mut kb_idx = 0usize;
+
+    for c in cats.iter_mut() {
+        if !c.overflow_roam {
+            let slot_x = compute_row_slot_x(kb_idx, kb_total, kb_w as i32, screen_w);
+            kb_idx += 1;
+            c.desk_pos = Some((slot_x, desk_y));
+            if !c.idle_roaming && !c.dragging && !c.watching && !c.singing {
+                c.move_to(conn, slot_x, desk_y);
+            }
+        }
+    }
+}
+
 fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>) {
     let Ok((conn, screen_num)) = x11rb::connect(None) else {
         eprintln!("pixel-desk-cat: cannot connect to X11 display");
@@ -1365,13 +1447,23 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
 
     let mut tracker = WindowTracker::new();
     let media_state = media_watcher::start_media_watcher();
+    let (cur_tx, cur_rx) = mpsc::channel::<(i32, i32)>();
+    window_tracker::spawn_cursor_watcher(cur_tx);
     let mut cached_media = MediaState::default();
     let mut cached_ledges: Vec<Ledge> = Vec::new();
     let mut prev_keymap = [0u8; 32];
     let screen_w = screen.width_in_pixels as i32;
     let screen_h = screen.height_in_pixels as i32;
-    let mut tracked_cursor = (screen_w / 2, screen_h / 2);
-    let mut last_x11_cursor = tracked_cursor;
+    enforce_keyboard_capacity(&mut cats, &conn, &cfg, screen_w);
+    relayout_desk_positions(&mut cats, &conn, &cfg, screen_w, screen_h);
+    let initial_cursor = conn
+        .query_pointer(screen.root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|p| (p.root_x as i32, p.root_y as i32))
+        .unwrap_or((screen_w / 2, screen_h / 2));
+    let mut tracked_cursor = initial_cursor;
+    let mut last_x11_cursor = initial_cursor;
     let mut tick: u64 = 0;
 
     loop {
@@ -1390,13 +1482,15 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     save_config(&cfg);
                 }
                 TrayCmd::AddCat(opt_id) => {
-                    if cats.len() < 10 {
+                    if cats.len() < MAX_CATS {
                         let cid = opt_id.unwrap_or_else(|| pick_distinct_cat(&cats, &mut rng));
                         let offset_x = ((cats.len() as i32) * 150) % 900;
                         if let Some(cat) = CatEntity::spawn(
                             &conn, screen, depth, visual, cmap, cid, &cfg, offset_x, &mut rng,
                         ) {
                             cats.push(cat);
+                            enforce_keyboard_capacity(&mut cats, &conn, &cfg, screen_w);
+                            relayout_desk_positions(&mut cats, &conn, &cfg, screen_w, screen_h);
                         }
                     }
                 }
@@ -1405,6 +1499,8 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         if let Some(removed) = cats.pop() {
                             let _ = conn.destroy_window(removed.win);
                             let _ = conn.free_gc(removed.gc);
+                            enforce_keyboard_capacity(&mut cats, &conn, &cfg, screen_w);
+                            relayout_desk_positions(&mut cats, &conn, &cfg, screen_w, screen_h);
                         }
                     }
                 }
@@ -1414,6 +1510,8 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         c.scale = s;
                         c.resize_if_needed(&conn, cfg.click_through);
                     }
+                    enforce_keyboard_capacity(&mut cats, &conn, &cfg, screen_w);
+                    relayout_desk_positions(&mut cats, &conn, &cfg, screen_w, screen_h);
                     save_config(&cfg);
                 }
                 TrayCmd::ToggleAlwaysRoam(val) => {
@@ -1423,6 +1521,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         c.last_activity = now;
                         c.is_sleeping = false;
                         if val {
+                            c.overflow_roam = false;
                             c.desk_pos = Some((c.win_x, c.win_y));
                             c.idle_roaming = true;
                             c.returning_to_desk = false;
@@ -1431,6 +1530,10 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         } else if !cfg.cursor_play {
                             c.wake_up(&conn, &cfg);
                         }
+                    }
+                    if !val {
+                        enforce_keyboard_capacity(&mut cats, &conn, &cfg, screen_w);
+                        relayout_desk_positions(&mut cats, &conn, &cfg, screen_w, screen_h);
                     }
                     save_config(&cfg);
                 }
@@ -1509,6 +1612,11 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             }
         }
 
+        // Compositor cursor watcher updates (Hyprland / KDE Wayland)
+        while let Ok(pos) = cur_rx.try_recv() {
+            tracked_cursor = pos;
+        }
+
         // Handle X11 mouse drag & click-to-pet events (when click_through is off)
         while let Ok(Some(ev)) = conn.poll_for_event() {
             match ev {
@@ -1585,8 +1693,8 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
             }
         }
 
-        // Also sync cursor via X11 QueryPointer when cursor_play is enabled
-        if cfg.cursor_play && tick % 2 == 0 {
+        // Also sync cursor via X11 QueryPointer when cursor_play or click_through is enabled
+        if (cfg.cursor_play || cfg.click_through) && tick % 2 == 0 {
             if let Ok(cookie) = conn.query_pointer(screen.root) {
                 if let Ok(ptr) = cookie.reply() {
                     let qpos = (ptr.root_x as i32, ptr.root_y as i32);
@@ -1711,9 +1819,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                         cats[i].idle_roaming = false;
                         cats[i].resize_if_needed(&conn, cfg.click_through);
                     }
-                    let offset_x = ((i as i32) * (cats[i].w as i32 + 12)) % 900;
-                    let spot_x = (screen_w - cats[i].w as i32 - 32 - offset_x)
-                        .clamp(0, (screen_w - cats[i].w as i32).max(0));
+                    let spot_x = compute_row_slot_x(i, cats.len(), cats[i].w as i32, screen_w);
                     let spot_y = (screen_h - cats[i].h as i32 - 56).max(0);
                     cats[i].move_to(&conn, spot_x, spot_y);
                     cats[i].pet_state = PetState::Sit;
@@ -1724,9 +1830,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                     cats[i].resize_if_needed(&conn, cfg.click_through);
                 }
 
-                let offset_x = ((i as i32) * (cats[i].w as i32 + 12)) % 900;
-                let spot_x = (screen_w - cats[i].w as i32 - 32 - offset_x)
-                    .clamp(0, (screen_w - cats[i].w as i32).max(0));
+                let spot_x = compute_row_slot_x(i, cats.len(), cats[i].w as i32, screen_w);
                 let spot_y = (screen_h - cats[i].h as i32 - 56).max(0);
                 let dx = spot_x - cats[i].win_x;
                 let dy = spot_y - cats[i].win_y;
@@ -1767,7 +1871,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 cats[i].play_bubble_ticks = 0;
                 cats[i].media_bubble_text.clear();
                 cats[i].last_activity = now;
-                if !cfg.always_roam && !cfg.cursor_play && cats[i].desk_pos.is_some() {
+                if !cfg.always_roam && !cats[i].overflow_roam && !cfg.cursor_play && cats[i].desk_pos.is_some() {
                     let desk_x = cats[i].desk_pos.map(|p| p.0).unwrap_or(cats[i].win_x);
                     cats[i].returning_to_desk = true;
                     cats[i].current_ledge = None;
@@ -1783,6 +1887,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 && !is_happy
                 && !cats[i].dragging
                 && (cfg.always_roam
+                    || cats[i].overflow_roam
                     || cfg.cursor_play
                     || idle_dur >= Duration::from_secs(IDLE_ROAM_TIMEOUT_SEC))
             {
@@ -2706,8 +2811,7 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 }
 
                 if !c.media_bubble_text.is_empty() && (c.watching || c.singing) {
-                    let max_chars = (((bw as i32 - 14) / 6).clamp(8, 28)) as usize;
-                    let lines = wrap_text(&c.media_bubble_text, max_chars, 5);
+                    let lines = wrap_text_for_width(&c.media_bubble_text, bw as i32 - 4, 5, 1);
                     let tw = wrapped_badge_width(&lines, 1);
                     let th = wrapped_badge_height(&lines, 1);
                     let bx = ((bw as i32 - tw) / 2).max(2);
@@ -2748,6 +2852,28 @@ fn run_app(rx: Receiver<TrayCmd>, mut cfg: CatConfig, startup_cats: Vec<String>)
                 }
             }
 
+            // Smooth hover see-through fade when Click-Through mode is ON
+            let hovered = cfg.click_through
+                && tracked_cursor.0 >= c.win_x - 20
+                && tracked_cursor.0 <= c.win_x + c.w as i32 + 20
+                && tracked_cursor.1 >= c.win_y - 12
+                && tracked_cursor.1 <= c.win_y + c.h as i32 + 48;
+            let target_alpha: u16 = if hovered { 80 } else { 255 };
+            if c.hover_alpha > target_alpha {
+                c.hover_alpha = c.hover_alpha.saturating_sub(35).max(target_alpha);
+            } else if c.hover_alpha < target_alpha {
+                c.hover_alpha = (c.hover_alpha + 35).min(target_alpha);
+            }
+            if c.hover_alpha < 255 {
+                let alpha = c.hover_alpha;
+                for px in c.bgra.chunks_exact_mut(4) {
+                    px[0] = ((px[0] as u16 * alpha) / 255) as u8;
+                    px[1] = ((px[1] as u16 * alpha) / 255) as u8;
+                    px[2] = ((px[2] as u16 * alpha) / 255) as u8;
+                    px[3] = ((px[3] as u16 * alpha) / 255) as u8;
+                }
+            }
+
             let _ = conn.put_image(
                 ImageFormat::Z_PIXMAP,
                 c.win,
@@ -2774,9 +2900,9 @@ fn print_help() {
          Usage: pixel-desk-cat [OPTIONS]\n\n\
          Options:\n\
            --cat <MODEL>         Cat model ({})\n\
-           --cats <M1,M2>        Comma-separated list of cat models (1-10)\n\
+           --cats <M1,M2>        Comma-separated list of cat models (1-20)\n\
            --scale <2-5>         Pixel scale multiplier (default: 4)\n\
-           --count <1-10>        Number of cats to launch at startup (default: 1)\n\
+           --count <1-20>        Number of cats to launch at startup (default: 1)\n\
            --export-icon <PATH>  Export 64x64 pixel-cat PNG icon and exit\n\
            -h, --help            Show this help message",
         env!("CARGO_PKG_VERSION"),
@@ -2836,7 +2962,7 @@ fn main() {
                         }
                     }
                     if !parsed.is_empty() {
-                        cli_cats = Some(parsed.into_iter().take(10).collect());
+                        cli_cats = Some(parsed.into_iter().take(MAX_CATS).collect());
                     }
                 }
             }
@@ -2850,7 +2976,7 @@ fn main() {
             "--count" => {
                 if let Some(val) = args.next() {
                     if let Ok(n) = val.parse::<usize>() {
-                        cli_count = Some(n.clamp(1, 10));
+                        cli_count = Some(n.clamp(1, MAX_CATS));
                     }
                 }
             }
@@ -2867,7 +2993,7 @@ fn main() {
     let startup_cats: Vec<String> = if let Some(list) = cli_cats {
         list
     } else if cli_cat.is_none() && cli_count.is_none() && !cfg_cats.is_empty() {
-        cfg_cats.into_iter().take(10).collect()
+        cfg_cats.into_iter().take(MAX_CATS).collect()
     } else {
         let count = cli_count.unwrap_or(1);
         let first = cli_cat.clone().unwrap_or_else(|| cfg.cat_id.clone());

@@ -162,6 +162,7 @@ fn have(cmd: &str) -> bool {
 }
 
 /// Extract the quoted string value following an MPRIS `busctl` key like `"xesam:title" s "..."`.
+/// Properly decodes C-style octal UTF-8 escapes (`\345\220\233` -> `君`) emitted by `busctl`.
 fn extract_busctl_str(meta: &str, key: &str) -> String {
     let needle = format!("\"{key}\"");
     let Some(pos) = meta.find(&needle) else {
@@ -172,22 +173,71 @@ fn extract_busctl_str(meta: &str, key: &str) -> String {
     let Some(q1) = rest.find('"') else {
         return String::new();
     };
-    let after_q1 = &rest[q1 + 1..];
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in after_q1.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
+    let raw = rest[q1 + 1..].as_bytes();
+    let mut bytes: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let b = raw[i];
+        if b == b'"' {
             break;
+        }
+        if b == b'\\' && i + 1 < raw.len() {
+            let next = raw[i + 1];
+            match next {
+                b'\\' | b'"' | b'\'' => {
+                    bytes.push(next);
+                    i += 2;
+                }
+                b'n' => {
+                    bytes.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    bytes.push(b'\r');
+                    i += 2;
+                }
+                b't' => {
+                    bytes.push(b'\t');
+                    i += 2;
+                }
+                b'0'..=b'7' => {
+                    // Decode up to 3 octal digits into a raw byte
+                    let mut val: u16 = 0;
+                    let mut count = 0;
+                    while count < 3 && i + 1 + count < raw.len() {
+                        let d = raw[i + 1 + count];
+                        if (b'0'..=b'7').contains(&d) {
+                            val = val * 8 + (d - b'0') as u16;
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    bytes.push((val & 0xFF) as u8);
+                    i += 1 + count;
+                }
+                b'x' if i + 3 < raw.len() => {
+                    let hi = (raw[i + 2] as char).to_digit(16);
+                    let lo = (raw[i + 3] as char).to_digit(16);
+                    if let (Some(h), Some(l)) = (hi, lo) {
+                        bytes.push(((h << 4) | l) as u8);
+                        i += 4;
+                    } else {
+                        bytes.push(next);
+                        i += 2;
+                    }
+                }
+                _ => {
+                    bytes.push(next);
+                    i += 2;
+                }
+            }
         } else {
-            out.push(ch);
+            bytes.push(b);
+            i += 1;
         }
     }
-    out
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Strip noisy browser/player suffixes and normalize whitespace for bubble display.
@@ -405,5 +455,11 @@ mod tests {
         let meta = r#"a{sv} 2 "xesam:artist" as 1 "Channel" "xesam:title" s "Lofi   Beats  to Relax - YouTube""#;
         assert_eq!(extract_player_title(meta), "Lofi Beats to Relax");
         assert_eq!(clean_media_title("My   Track - YouTube Music"), "My Track");
+    }
+
+    #[test]
+    fn decodes_busctl_octal_utf8_japanese_title() {
+        let meta = r#"a{sv} 1 "xesam:title" s "\345\220\233\343\201\256\345\211\215\343\201\252\343\202\211 (With You)""#;
+        assert_eq!(extract_player_title(meta), "君の前なら (With You)");
     }
 }
